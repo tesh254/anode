@@ -1,0 +1,56 @@
+src/views/device.rs
+  s_ca0e5e787aeed9::t_c6b7ac704bb358 763-768,857-858,861
+src/hardware_client.rs
+  s_ca0e5e787aeed9::t_b604a4f1e85991 124,140-144,162,166
+anode-core/src/service/mod.rs
+  s_ca0e5e787aeed9::t_b604a4f1e85991 279-283,290-302,308
+anode-core/src/service/operations.rs
+  s_ca0e5e787aeed9::t_c2b46f7a193f7e 80-118,621-631,633,638,940,957-961,969-974
+  s_ca0e5e787aeed9::t_b604a4f1e85991 929
+  s_ca0e5e787aeed9::t_25072c17107630 119-123,930-931,933-939
+  s_ca0e5e787aeed9::t_d21eb47e8cff63 190-197,199-203
+  s_ca0e5e787aeed9::t_0bb388be056007 932
+src/workspace_state.rs
+  s_ca0e5e787aeed9::t_b604a4f1e85991 168-169,329,635-640
+  s_ca0e5e787aeed9::t_fcb7c5afc9b85f 1929-1936
+anode-core/src/service/discovery.rs
+  s_ca0e5e787aeed9::t_d21eb47e8cff63 111
+anode-core/src/profiles.rs
+  s_ca0e5e787aeed9::t_b604a4f1e85991 32-46
+  s_ca0e5e787aeed9::t_5da6f449c26bba 385
+src/panels/flash.rs
+  s_ca0e5e787aeed9::t_c6b7ac704bb358 539-541,544-546,701
+  s_ca0e5e787aeed9::t_10d49920b9f8d7 542-543
+anode-core/src/esp.rs
+  s_ca0e5e787aeed9::t_d21eb47e8cff63 413-443,765-783,788-792,797-798
+  s_ca0e5e787aeed9::t_c6b7ac704bb358 784-787,793-796
+  s_ca0e5e787aeed9::t_cd01f3750f501c 799
+anode-core/src/device.rs
+  s_ca0e5e787aeed9::t_25072c17107630 35,1010-1031,1066-1078,1090
+  s_ca0e5e787aeed9::t_d21eb47e8cff63 581-585,654,1245-1246
+  s_ca0e5e787aeed9::t_b604a4f1e85991 209-212,214-219,221-246,248-268,1719-1742
+  s_ca0e5e787aeed9::t_c2b46f7a193f7e 297-318,321,324-326,335-338,342-384,1743-1782,1788,1794
+  s_ca0e5e787aeed9::t_e743d291602835 29-31,34,36-38,1783-1787,1789-1793
+anode-core/tests/fixtures/circuitpython/v11.0.1/boot_out-esp32s3.txt
+  s_ca0e5e787aeed9::t_fa078e26895026 1-5
+docs/agent-interface-spec.md
+  s_ca0e5e787aeed9::t_24384a3ac2d313 35-39,50-51
+docs/architecture.md
+  s_ca0e5e787aeed9::t_f71cb2b0cb2bc3 166-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9c6028cff025ed1715329b00e143d379a076a192",
+  "prompts": {},
+  "sessions": {
+    "s_ca0e5e787aeed9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e899ea0f-02fc-440e-aeee-8c86915fbaad",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "ericwachira-nrny <eric.wachira@neurony.ro>"
+    }
+  }
+}
