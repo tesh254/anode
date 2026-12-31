@@ -1,0 +1,19 @@
+docs/release.md
+  s_32a0b8d4da6749::t_fb577ad9053fbe 5-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f69a175c5eb1f9e403b5b737529c8d1098d4d32b",
+  "prompts": {},
+  "sessions": {
+    "s_32a0b8d4da6749": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d406692e-a648-4005-af77-d0b6c9747ff6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "ericwachira-nrny <eric.wachira@neurony.ro>"
+    }
+  }
+}
