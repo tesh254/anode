@@ -538,6 +538,13 @@ pub fn diagnose(tail: &str, expected: Option<Chip>) -> Diagnosis {
     if let Some(found) = wrong_chip(tail) {
         let expected = expected
             .map(|chip| chip.label().to_string())
+            .filter(|chip| *chip != found)
+            // esptool names what the image was built for: "…, not ESP32."
+            .or_else(|| {
+                let (_, rest) = tail.split_once(&format!("{found}, not "))?;
+                let chip = rest.split(['.', ' ', '\n']).next()?;
+                (!chip.is_empty()).then(|| format!("an {chip}"))
+            })
             .unwrap_or_else(|| "the selected board's chip".into());
         return Diagnosis {
             kind: FailureKind::WrongChip,

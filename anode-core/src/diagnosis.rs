@@ -31,13 +31,27 @@ pub struct FailureReport {
     pub evidence: Vec<String>,
     pub confident: bool,
 }
+/// The first thing a compiler or linker objected to. Everything after it is
+/// usually a consequence, and the last line only says that the build failed.
+fn build_error(text: &str) -> Option<&str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?m)^\S[^\n]*?(?::\d+(?::\d+)?: (?:fatal )?error: |undefined reference to )[^\n]*",
+        )
+        .unwrap()
+    });
+    re.find(text).map(|line| line.as_str().trim())
+}
 pub fn diagnose(text: &str, ctx: &RecoveryContext) -> FailureReport {
+    let build = build_error(text);
     use esp::FailureKind as E;
     use FailureKind::*;
     let d = esp::diagnose(text, ctx.board.map(|b| b.chip));
     let r = R::from_error(text);
     let lower = text.to_lowercase();
     let kind = match (d.kind, r) {
+        _ if build.is_some() => BuildFailed,
         (_, Some(R::RawRepl)) => RawReplFailed,
         (E::PortBusy, _) | (_, Some(R::PortBusy)) => PortBusy,
         (E::Denied, _) | (_, Some(R::AccessDenied)) => AccessDenied,
@@ -52,12 +66,18 @@ pub fn diagnose(text: &str, ctx: &RecoveryContext) -> FailureReport {
         _ if lower.contains("timed out") => Timeout,
         _ => Unknown,
     };
-    let steps = ctx.steps(r.unwrap_or(R::General));
+    // Checking the cable does not fix a line of code.
+    let steps = match build {
+        Some(_) => vec!["Fix the first error, then build again. Later ones often follow from it."],
+        None => ctx.steps(r.unwrap_or(R::General)),
+    };
     let last = text
         .lines()
         .rfind(|l| !l.trim().is_empty())
         .unwrap_or("No error output");
-    let what = if d.kind != E::Other {
+    let what = if let Some(error) = build {
+        error.into()
+    } else if d.kind != E::Other {
         d.what
     } else if let Some(r) = r {
         r.title().into()
@@ -66,6 +86,7 @@ pub fn diagnose(text: &str, ctx: &RecoveryContext) -> FailureReport {
     };
     let next = d
         .next
+        .filter(|_| build.is_none())
         .or_else(|| r.and_then(|_| steps.first().map(|s| s.to_string())));
     FailureReport {
         kind,
@@ -85,5 +106,31 @@ pub fn diagnose(text: &str, ctx: &RecoveryContext) -> FailureReport {
             .rev()
             .collect(),
         confident: kind != Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_build_failure_leads_with_the_compilers_first_error() {
+        let ctx = RecoveryContext {
+            port: String::new(),
+            runtime: crate::boards::Runtime::Native,
+            board: None,
+        };
+        // From PlatformIO 6.2.0, shortened.
+        let text = "PlatformIO build failed\nsrc/main.cpp: In function 'void setup()':\nsrc/main.cpp:4:11: error: 'LED_BUILTIN' was not declared in this scope\n    4 |   pinMode(LED_BUILTIN, OUTPUT);\nsrc/main.cpp:9:16: error: 'LED_BUILTIN' was not declared in this scope\n*** [.pio/build/esp32dev/src/main.cpp.o] Error 1\n===== [FAILED] Took 165.29 seconds =====";
+        let report = diagnose(text, &ctx);
+        assert_eq!(report.kind, FailureKind::BuildFailed);
+        assert!(report.what.starts_with("src/main.cpp:4:11: error:"));
+        assert_eq!(report.steps.len(), 1);
+        // A missing header mentions a missing file, and is still a build error.
+        let header = "src/main.cpp:1:10: fatal error: foo.h: No such file or directory";
+        assert_eq!(diagnose(header, &ctx).what, header);
+        // esptool's own wording is untouched.
+        let flash =
+            "A fatal error occurred: Failed to connect to ESP32-S3: No serial data received.";
+        assert_eq!(diagnose(flash, &ctx).kind, FailureKind::NoAnswer);
     }
 }

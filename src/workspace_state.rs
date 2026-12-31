@@ -1815,7 +1815,7 @@ impl Workspace {
             .join("Anode");
         let project_dir = unique_directory(&base, &template.directory_name());
 
-        match project::create_from_template(&project_dir, template) {
+        match project::create_from_template(&project_dir, template, self.active_board()) {
             Ok(_) => {
                 self.add_log(
                     LogKind::Ok,

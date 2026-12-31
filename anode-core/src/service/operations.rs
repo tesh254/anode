@@ -418,6 +418,14 @@ impl HardwareService {
                 }
                 return Ok(json!({"ok":true,"job_id_stopped":job.id}));
             }
+            if d.active.is_some_and(|r| !r.is_interpreted()) {
+                let mut e = err(
+                    "unsupported_operation",
+                    "This board is running a compiled program, which cannot be stopped from here",
+                );
+                e["next"] = json!("It runs until you upload another program or flash MicroPython");
+                return Err(e);
+            }
             let _l = self.lease(LeaseKey::Device(d.key.clone()), c, op, None)?;
             self.device(&p, true)?;
             device::stop_code(&d.port.path, &mut |_| {})
@@ -567,10 +575,13 @@ impl HardwareService {
                 }
                 "exec" => {
                     if !r.is_interpreted() {
-                        return Err(err(
+                        let mut e = err(
                             "unsupported_operation",
-                            "Compile and upload for this runtime",
-                        ));
+                            "This board is running a compiled program, not Python",
+                        );
+                        e["next"] =
+                            json!("Build and upload the project, or flash MicroPython first");
+                        return Err(e);
                     }
                     let mut tmp = tempfile::Builder::new()
                         .suffix(".py")
@@ -877,7 +888,21 @@ impl HardwareService {
             .and_then(|d| d.matched(&s).board)
             .or_else(|| p["board_id"].as_str().and_then(boards::board_by_id));
         let port = d.map(|d| d.port.path.as_str()).unwrap_or("");
-        let fail = |e| failure(e, d, r);
+        let fail = |e| {
+            let mut e = failure(e, d, r);
+            if e["details"]["failure"]["kind"] == "wrong_chip" {
+                // The project chose the chip, not the board picker.
+                let next = if kind == project::ProjectKind::EspIdf {
+                    "Set the project's target to this chip, then build again"
+                } else {
+                    "Set `board` in platformio.ini to one with this chip, then upload again"
+                };
+                e["next"] = json!(next);
+                e["details"]["failure"]["next"] = json!(next);
+                e["details"]["failure"]["steps"] = json!([]);
+            }
+            e
+        };
         if !upload && r.is_interpreted() {
             return Ok(json!({"not_applicable":true,"unsaved_buffers":unsaved}));
         }
@@ -983,6 +1008,16 @@ impl HardwareService {
                     }
                 }
             }
+        }
+        if let (true, Some(d)) = (upload, d) {
+            // This replaced whatever was running, so what was known is stale.
+            let _ = self.update(d, |d| {
+                if d.active != Some(r) {
+                    d.active = Some(r);
+                    d.running = None;
+                    d.checked = Some(now());
+                }
+            });
         }
         Ok(json!({"runtime":r,"project":dir,"unsaved_buffers":unsaved}))
     }

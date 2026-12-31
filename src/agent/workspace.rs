@@ -318,7 +318,9 @@ impl Workspace {
                     "Unknown template_id; call anode_project_templates to list valid IDs",
                 );
             };
-            if let Err(error) = crate::project::create_from_template(&project_dir, template) {
+            if let Err(error) =
+                crate::project::create_from_template(&project_dir, template, self.active_board())
+            {
                 return tools::error("create_failed", &error.to_string());
             }
         } else if let Err(error) = std::fs::create_dir_all(&project_dir) {

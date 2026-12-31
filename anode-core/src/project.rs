@@ -1,7 +1,7 @@
 //! Project files, the kind of project a folder holds, and the templates that
 //! create one.
 
-use crate::boards::Runtime;
+use crate::boards::{BoardDef, Runtime};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +357,11 @@ while True:
 ";
 
 const ARDUINO_BLINK: &str = "\
+// Many ESP32 boards name no LED of their own. GPIO 2 is the usual place.
+#ifndef LED_BUILTIN
+#define LED_BUILTIN 2
+#endif
+
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
   Serial.begin(115200);
@@ -372,8 +377,8 @@ void loop() {
 ";
 
 const PLATFORMIO_INI: &str = "\
-; Change `board` to match the board you are using. Anode fills in the id it
-; knows for the selected board when you create the project from its panel.
+; `board` is the selected board when Anode knows its PlatformIO id, and an
+; original ESP32 otherwise. Change it, and `platform`, to use another one.
 [env:esp32dev]
 platform = espressif32
 board = esp32dev
@@ -383,6 +388,11 @@ monitor_speed = 115200
 
 const PLATFORMIO_MAIN: &str = "\
 #include <Arduino.h>
+
+// Many ESP32 boards name no LED of their own. GPIO 2 is the usual place.
+#ifndef LED_BUILTIN
+#define LED_BUILTIN 2
+#endif
 
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
@@ -484,11 +494,30 @@ pub const TEMPLATES: &[Template] = &[
 ];
 
 /// Write every file of `template` into `dir`, returning the main file's path.
-pub fn create_from_template(dir: &Path, template: &Template) -> std::io::Result<PathBuf> {
+/// Set a PlatformIO file up for a board: its id, and the platform its chip
+/// is built with. Left as it is for a board PlatformIO has no name for.
+fn platformio_ini(content: &str, board: Option<&BoardDef>) -> String {
+    match board.and_then(|board| board.pio_board.map(|id| (id, board.chip.pio_platform()))) {
+        Some((id, platform)) => content
+            .replace("esp32dev", id)
+            .replace("platform = espressif32", &format!("platform = {platform}")),
+        None => content.to_string(),
+    }
+}
+
+pub fn create_from_template(
+    dir: &Path,
+    template: &Template,
+    board: Option<&BoardDef>,
+) -> std::io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let mut main = None;
     for (name, content) in template.files {
-        let path = create_file(dir, name, content)?;
+        let content = match *name {
+            "platformio.ini" => platformio_ini(content, board),
+            _ => content.to_string(),
+        };
+        let path = create_file(dir, name, &content)?;
         if main.is_none() {
             main = Some(path);
         }
@@ -577,7 +606,7 @@ mod tests {
     fn templates_create_every_file_they_declare() {
         for template in TEMPLATES {
             let dir = tempfile::tempdir().unwrap();
-            let main = create_from_template(dir.path(), template).unwrap();
+            let main = create_from_template(dir.path(), template, None).unwrap();
             assert!(main.ends_with(template.main_file()));
             for (name, _) in template.files {
                 assert!(
@@ -590,10 +619,31 @@ mod tests {
     }
 
     #[test]
+    fn a_platformio_project_is_set_up_for_the_selected_board() {
+        let template = TEMPLATES
+            .iter()
+            .find(|template| template.id == "platformio-arduino")
+            .unwrap();
+        let ini = |board: Option<&str>| {
+            let dir = tempfile::tempdir().unwrap();
+            let board = board.map(|id| crate::boards::board_by_id(id).unwrap());
+            create_from_template(dir.path(), template, board).unwrap();
+            std::fs::read_to_string(dir.path().join("platformio.ini")).unwrap()
+        };
+        let s3 = ini(Some("esp32-s3-generic"));
+        assert!(s3.contains("[env:esp32-s3-devkitc-1]"), "{s3}");
+        assert!(s3.contains("\nboard = esp32-s3-devkitc-1\n"), "{s3}");
+        assert!(s3.contains("platform = espressif32"), "{s3}");
+        assert!(ini(None).contains("board = esp32dev"));
+        let uno = ini(Some("arduino-uno"));
+        assert!(uno.contains("platform = atmelavr"), "{uno}");
+    }
+
+    #[test]
     fn each_template_lands_as_the_project_kind_it_describes() {
         for template in TEMPLATES {
             let dir = tempfile::tempdir().unwrap();
-            create_from_template(dir.path(), template).unwrap();
+            create_from_template(dir.path(), template, None).unwrap();
             let kind = detect_project_kind(dir.path());
             assert_eq!(
                 kind.runtime(),

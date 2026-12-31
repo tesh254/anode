@@ -215,6 +215,28 @@ impl Chip {
     }
 
     /// The ESP-IDF target name (`idf.py set-target <target>`).
+    /// The PlatformIO platform that builds for this chip.
+    pub fn pio_platform(self) -> &'static str {
+        match self {
+            Chip::Esp8266 => "espressif8266",
+            Chip::Esp32
+            | Chip::Esp32S2
+            | Chip::Esp32S3
+            | Chip::Esp32C3
+            | Chip::Esp32C6
+            | Chip::Esp32H2 => "espressif32",
+            Chip::Rp2040 | Chip::Rp2350 => "raspberrypi",
+            Chip::Atmega328p | Chip::Atmega2560 | Chip::Atmega32u4 => "atmelavr",
+            Chip::Atmega4809 => "atmelmegaavr",
+            Chip::Ra4m1 => "renesas-ra",
+            Chip::Samd21 | Chip::Samd51 | Chip::Sam3x8e => "atmelsam",
+            Chip::Nrf51822 => "nordicnrf51",
+            Chip::Nrf52840 => "nordicnrf52",
+            Chip::Stm32f1 | Chip::Stm32f4 | Chip::Stm32h7 => "ststm32",
+            Chip::Imxrt1062 | Chip::Mk20dx256 => "teensy",
+        }
+    }
+
     pub fn idf_target(self) -> Option<&'static str> {
         Some(match self {
             Chip::Esp32 => "esp32",

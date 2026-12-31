@@ -391,7 +391,11 @@ impl HardwareService {
                         self.device(&json!({"device_key":d.key,"generation":d.generation}), true)?;
                     let running = device::running_firmware(&d.port.path);
                     self.update(&d, |d| {
-                        d.active = running.as_deref().and_then(firmware_runtime);
+                        // A compiled program answers nothing, so silence does
+                        // not contradict the upload that put it there.
+                        if running.is_some() || d.active.is_none_or(|r| r.is_interpreted()) {
+                            d.active = running.as_deref().and_then(firmware_runtime);
+                        }
                         d.running = running;
                         d.checked = Some(now());
                     })?;

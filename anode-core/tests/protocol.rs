@@ -326,19 +326,12 @@ fn an_unconfirmed_chip_blocks_the_write_and_the_preview_says_so() {
 fn projects_upload_packages_and_build_one_environment() {
     let h = Host::new();
     h.cli(&["policy", "supervised"]);
-    let python = h.root.join("python");
-    fs::create_dir_all(python.join("lib")).unwrap();
-    fs::write(python.join("main.py"), "import lib.util").unwrap();
-    fs::write(python.join("lib/util.py"), "x = 1").unwrap();
-    let (status, _, stderr) = h.cli(&["upload", "--project", python.to_str().unwrap(), "--yes"]);
-    assert_eq!(status, 0, "{stderr}");
-    let calls = h.calls();
-    let made = calls.find("fs mkdir :lib\n").expect("make the directory");
-    assert!(made < calls.find(":lib/util.py").expect("copy into it"));
-
-    // Without an entry file the runtime has to be named.
-    fs::remove_file(python.join("main.py")).unwrap();
-    let library = python.to_str().unwrap();
+    // With no entry file and nothing known about the board, the runtime has to
+    // be named.
+    let library = h.root.join("library");
+    fs::create_dir(&library).unwrap();
+    fs::write(library.join("util.py"), "x = 1").unwrap();
+    let library = library.to_str().unwrap();
     let (status, _, stderr) = h.cli(&["upload", "--project", library, "--yes"]);
     assert_eq!(status, 2);
     assert!(stderr.contains("Name the runtime"), "{stderr}");
@@ -352,6 +345,16 @@ fn projects_upload_packages_and_build_one_environment() {
     ];
     assert_eq!(h.cli(&named).0, 0);
 
+    let python = h.root.join("python");
+    fs::create_dir_all(python.join("lib")).unwrap();
+    fs::write(python.join("main.py"), "import lib.util").unwrap();
+    fs::write(python.join("lib/util.py"), "x = 1").unwrap();
+    let (status, _, stderr) = h.cli(&["upload", "--project", python.to_str().unwrap(), "--yes"]);
+    assert_eq!(status, 0, "{stderr}");
+    let calls = h.calls();
+    let made = calls.find("fs mkdir :lib\n").expect("make the directory");
+    assert!(made < calls.find(":lib/util.py").expect("copy into it"));
+
     let native = h.root.join("native");
     fs::create_dir(&native).unwrap();
     fs::write(
@@ -361,6 +364,20 @@ fn projects_upload_packages_and_build_one_environment() {
     .unwrap();
     let (status, _, stderr) = h.cli(&["build", "--project", native.to_str().unwrap(), "--yes"]);
     assert_eq!(status, 0, "{stderr}");
+    // Once a compiled program is on the board, Python has nothing to talk to.
+    let project = native.to_str().unwrap();
+    assert_eq!(h.cli(&["upload", "--project", project, "--yes"]).0, 0);
+    let before = h.calls().matches("mpremote").count();
+    for command in [&["stop", "--yes"][..], &["run", "-c", "1", "--yes"]] {
+        let (_, _, stderr) = h.cli(command);
+        assert!(stderr.contains("compiled program"), "{stderr}");
+    }
+    assert_eq!(
+        h.calls().matches("mpremote").count(),
+        before,
+        "asked anyway"
+    );
+
     let calls = h.calls();
     let build = calls
         .lines()
