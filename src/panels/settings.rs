@@ -20,6 +20,7 @@ use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::link::Link;
+use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::sidebar::{Sidebar, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::spinner::Spinner;
@@ -220,6 +221,51 @@ pub(crate) struct SettingsScreen {
     probing: bool,
     _probe_task: Option<Task<()>>,
     job: Option<Job>,
+    /// The agent policy's mode as last read from disk. The CLI can change the
+    /// file too, so it is read again each time the Agent page opens.
+    hardware_access: Result<HardwareAccess, String>,
+}
+
+struct HardwareAccess {
+    mode: String,
+    /// Boards and projects with an "Allow always" answer, and what it covers.
+    always: Vec<(String, Vec<String>)>,
+}
+
+/// The policy modes a person can choose here, least access first.
+const HARDWARE_ACCESS: [(&str, &str); 2] = [
+    ("read_only", "Look only"),
+    ("supervised", "Ask before each action"),
+];
+
+fn read_hardware_access() -> Result<HardwareAccess, String> {
+    hardware_access(anode_core::service::policy::policy())
+}
+
+fn hardware_access(policy: anode_core::service::Reply) -> Result<HardwareAccess, String> {
+    let policy = policy.map_err(|error| {
+        error["message"]
+            .as_str()
+            .unwrap_or("Unreadable")
+            .to_string()
+    })?;
+    let always = policy["always"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(place, actions)| {
+            let actions = actions.as_array().into_iter().flatten();
+            let labels = actions
+                .filter_map(|action| action.as_str())
+                .map(crate::hardware_client::action_label)
+                .collect();
+            (place.clone(), labels)
+        })
+        .collect();
+    Ok(HardwareAccess {
+        mode: policy["mode"].as_str().unwrap_or("read_only").to_string(),
+        always,
+    })
 }
 
 impl SettingsScreen {
@@ -238,6 +284,7 @@ impl SettingsScreen {
             probing: false,
             _probe_task: None,
             job: None,
+            hardware_access: read_hardware_access(),
         };
         this.prepare(window, cx);
         this
@@ -559,6 +606,9 @@ impl SettingsScreen {
                         .active(item == page)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.page = item;
+                            if item == Page::Agent {
+                                this.hardware_access = read_hardware_access();
+                            }
                             cx.notify();
                         }))
                 })),
@@ -1455,6 +1505,7 @@ impl SettingsScreen {
                         ),
                 ),
             )
+            .child(self.render_hardware_access(cx))
             .child(
                 GroupBox::new().outline().title("History").child(
                     h_flex()
@@ -1506,6 +1557,102 @@ impl SettingsScreen {
                 ),
             )
             .into_any_element()
+    }
+
+    /// What an agent may do to a connected board. Choosing here also ends any
+    /// unattended grant, so the control never understates the agent's access.
+    fn render_hardware_access(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (mode, always) = match &self.hardware_access {
+            Ok(access) => (access.mode.as_str(), access.always.as_slice()),
+            Err(_) => ("", &[][..]),
+        };
+        let boards = self
+            .owner
+            .upgrade()
+            .map(|owner| owner.read(cx).settings.device.recent_boards.clone())
+            .unwrap_or_default();
+        let help = match mode {
+            "read_only" => {
+                "Agents can list boards, search the catalog and explain errors. They cannot reset, run or flash anything."
+            }
+            "supervised" => {
+                "Anode shows you each action and waits for your approval before it touches a board."
+            }
+            "autonomous" => {
+                "Unattended access was granted from the command line. Choosing an option here ends it."
+            }
+            _ => "",
+        };
+        GroupBox::new().outline().title("Hardware access").child(
+            v_flex()
+                .gap_3()
+                .child(
+                    RadioGroup::vertical("agent-hardware-access")
+                        .selected_index(HARDWARE_ACCESS.iter().position(|(id, _)| *id == mode))
+                        .children(
+                            HARDWARE_ACCESS
+                                .iter()
+                                .map(|(id, label)| Radio::new(*id).label(*label)),
+                        )
+                        .on_change(cx.listener(|this, index: &usize, _, cx| {
+                            if let Some((mode, _)) = HARDWARE_ACCESS.get(*index) {
+                                this.hardware_access =
+                                    hardware_access(anode_core::service::policy::set_mode(mode));
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(match &self.hardware_access {
+                    Ok(_) => div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(help),
+                    Err(error) => div()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(format!("Couldn’t use the hardware policy file: {error}")),
+                })
+                .children(always.iter().map(|(place, actions)| {
+                    // A project is its path. A board reads better by name.
+                    let name = match place.strip_prefix("project:") {
+                        Some(path) => path.to_string(),
+                        None => boards
+                            .iter()
+                            .find(|board| board.key == *place)
+                            .map(|board| format!("{} ({place})", board.name))
+                            .unwrap_or_else(|| place.clone()),
+                    };
+                    let place = place.clone();
+                    h_flex()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(div().text_sm().child(name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("Always allowed: {}", actions.join(", "))),
+                                ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("revoke-{place}")))
+                                .label("Revoke")
+                                .accessibility_label(format!("Revoke {name}"))
+                                .outline()
+                                .small()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.hardware_access = hardware_access(
+                                        anode_core::service::policy::revoke(&place),
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                })),
+        )
     }
 
     fn render_diagnostics_page(&self, cx: &mut Context<Self>) -> impl IntoElement {

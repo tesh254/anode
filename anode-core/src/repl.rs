@@ -30,6 +30,33 @@ pub enum ReplEvent {
     Error(String),
 }
 
+/// Take the text out of `carry`, leaving only a character still arriving.
+///
+/// A byte that can never be part of a character becomes U+FFFD. A reset prints
+/// some, and one left in place would hold back everything after it.
+fn decode(carry: &mut Vec<u8>) -> String {
+    let mut text = String::new();
+    loop {
+        match std::str::from_utf8(carry) {
+            Ok(rest) => {
+                text.push_str(rest);
+                carry.clear();
+                return text;
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                text.push_str(&String::from_utf8_lossy(&carry[..valid]));
+                let Some(bad) = e.error_len() else {
+                    carry.drain(..valid);
+                    return text;
+                };
+                text.push(char::REPLACEMENT_CHARACTER);
+                carry.drain(..valid + bad);
+            }
+        }
+    }
+}
+
 enum Command {
     Write(Vec<u8>),
     Close,
@@ -55,7 +82,7 @@ impl ReplConnection {
         Self::open_inner(path, None)
     }
 
-    pub(crate) fn open_exclusive(
+    pub fn open_exclusive(
         path: &str,
         lease: crate::hardware::PortLease,
     ) -> Result<(Self, Receiver<ReplEvent>), String> {
@@ -66,11 +93,17 @@ impl ReplConnection {
         path: &str,
         lease: Option<Arc<crate::hardware::PortLease>>,
     ) -> Result<(Self, Receiver<ReplEvent>), String> {
-        let mut port = serialport::new(path, REPL_BAUD)
+        let port = serialport::new(path, REPL_BAUD)
             .timeout(Duration::from_millis(50))
             .open()
             .map_err(|e| e.to_string())?;
+        Self::start(port, lease)
+    }
 
+    fn start(
+        mut port: Box<dyn serialport::SerialPort>,
+        lease: Option<Arc<crate::hardware::PortLease>>,
+    ) -> Result<(Self, Receiver<ReplEvent>), String> {
         // Opening can reset the board; interrupt anything running and reprint
         // the version banner + prompt so the REPL is interactive.
         let _ = port.write_all(b"\x03\x03\x02");
@@ -80,11 +113,11 @@ impl ReplConnection {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<ReplEvent>();
         let state = Arc::new(Mutex::new(ReplState::Open));
 
-        // Writer + reader live on one background thread: `port` is a single
-        // `Box<dyn SerialPort>` and is neither Sync nor cheap to clone.
+        // Each thread has its own handle. Sharing one behind a lock starves the
+        // writer: the reader waits in `read` with the lock held and takes it
+        // again at once, so a Ctrl-C could sit unsent for seconds.
         let writer_state = state.clone();
-        let writer_port = Arc::new(Mutex::new(port));
-        let reader_port = writer_port.clone();
+        let mut reader_port = port.try_clone().map_err(|e| e.to_string())?;
 
         // Writer loop
         let writer_events = event_tx.clone();
@@ -96,14 +129,13 @@ impl ReplConnection {
                 while let Ok(cmd) = cmd_rx.recv() {
                     match cmd {
                         Command::Write(bytes) => {
-                            let mut port = writer_port.lock().unwrap();
                             if let Err(e) = port.write_all(&bytes).and_then(|_| port.flush()) {
                                 let _ = writer_events.send(ReplEvent::Error(e.to_string()));
                             }
                         }
                         Command::Close => {
-                            // Dropping the Arc<Mutex<SerialPort>> in both
-                            // threads closes the device file.
+                            // The device closes once both threads have
+                            // dropped their handle.
                             break;
                         }
                     }
@@ -124,15 +156,9 @@ impl ReplConnection {
                         return;
                     }
                     let mut buf = [0u8; 1024];
-                    let mut port = reader_port.lock().unwrap();
-                    let n = match port.read(&mut buf) {
-                        Ok(0) => {
-                            // Timeout with no data — just poll again.
-                            drop(port);
-                            // If the writer thread wants out, the receiver is
-                            // dropped; detect closed channel lazily below.
-                            continue;
-                        }
+                    let n = match reader_port.read(&mut buf) {
+                        // Timeout with no data — just poll again.
+                        Ok(0) => continue,
                         Ok(n) => n,
                         Err(e)
                             if e.kind() == std::io::ErrorKind::TimedOut
@@ -147,22 +173,9 @@ impl ReplConnection {
                             return;
                         }
                     };
-                    drop(port);
 
                     carry.extend_from_slice(&buf[..n]);
-                    // Decode as UTF-8, deferring incomplete trailing sequences.
-                    let text = match std::str::from_utf8(&carry) {
-                        Ok(s) => {
-                            let s = s.to_string();
-                            carry.clear();
-                            s
-                        }
-                        Err(e) if e.valid_up_to() > 0 => {
-                            let valid = carry.drain(..e.valid_up_to()).collect::<Vec<u8>>();
-                            String::from_utf8_lossy(&valid).to_string()
-                        }
-                        Err(_) => continue,
-                    };
+                    let text = decode(&mut carry);
 
                     // Filter ESP32-S3 ROM bootloader boot-loop spam: "invalid
                     // header: 0x..." repeats when flash has no valid firmware.
@@ -237,5 +250,47 @@ mod tests {
     fn open_fails_cleanly_for_a_missing_device() {
         let result = ReplConnection::open("/dev/does-not-exist-anode-test");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn decoding_waits_for_a_split_character_but_not_for_a_broken_one() {
+        let mut carry = b"ok \xe4\xbd".to_vec();
+        assert_eq!(decode(&mut carry), "ok ");
+        carry.extend_from_slice(b"\xa0\n");
+        assert_eq!(decode(&mut carry), "\u{4f60}\n");
+        let mut noise = b"\xffboot\xfe>>> ".to_vec();
+        assert_eq!(decode(&mut noise), "\u{fffd}boot\u{fffd}>>> ");
+        assert!(noise.is_empty());
+    }
+
+    /// The reader is waiting for the board nearly all the time, and an
+    /// interrupt must not wait for the reader.
+    #[cfg(unix)]
+    #[test]
+    fn typing_reaches_an_idle_board_at_once() {
+        use serialport::{SerialPort, TTYPort};
+        use std::time::Instant;
+        let (mut board, mut terminal) = TTYPort::pair().unwrap();
+        board.set_timeout(Duration::from_secs(5)).unwrap();
+        // As `open` sets it.
+        terminal.set_timeout(Duration::from_millis(50)).unwrap();
+        // Opening flushes, which waits until this side has read.
+        let opening = std::thread::spawn(|| ReplConnection::start(Box::new(terminal), None));
+        let mut hello = [0; 3];
+        board.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, b"\x03\x03\x02");
+        let (repl, events) = opening.join().unwrap().unwrap();
+        for _ in 0..20 {
+            let sent = Instant::now();
+            repl.send(b"\x03");
+            board.read_exact(&mut [0]).unwrap();
+            let took = sent.elapsed();
+            assert!(took < Duration::from_millis(300), "waited {took:?}");
+        }
+        board.write_all(b"\xff>>> ").unwrap();
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            ReplEvent::Data(text) => assert!(text.starts_with('\u{fffd}'), "{text:?}"),
+            other => panic!("{other:?}"),
+        }
     }
 }

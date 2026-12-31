@@ -72,7 +72,6 @@ pub(crate) fn schemas() -> Vec<Value> {
     let limit = json!({"type":"integer","minimum":1,"maximum":32768,"default":8192});
     let definitions = [
         ("anode_project_context", "Read current board, runtime, project and unsaved-buffer context.", json!({}), vec![]),
-        ("anode_board_status", "Inspect selected board, detection confidence and current lease state. No verified pinout is implied.", json!({}), vec![]),
         ("anode_project_files", "List project files, including unsaved-buffer revisions.", json!({"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":200}}), vec![]),
         ("anode_project_read", "Read a live project buffer, falling back to a bounded disk read. Paths must stay inside the project.", json!({"path":string,"limit":limit}), vec!["path"]),
         ("anode_project_search", "Literal search of current project buffers. Results carry file and line numbers.", json!({"query":string,"limit":{"type":"integer","minimum":1,"maximum":100}}), vec!["query"]),
@@ -81,9 +80,6 @@ pub(crate) fn schemas() -> Vec<Value> {
         ("anode_terminal_tail", "Read captured project terminal output without typing into the user's shell.", json!({"limit":limit}), vec![]),
         ("anode_terminal_exec", "Request an independent terminal command in the project directory. Requires approval showing exact argv in Anode. This is an unrestricted local process; use read tools first. Returns a cancellable bounded job.", json!({"command":string,"args":{"type":"array","maxItems":100,"items":{"type":"string","maxLength":8192}},"timeout_seconds":{"type":"integer","minimum":1,"maximum":120},"context_revision":string,"request_id":string}), vec!["command","args","context_revision","request_id"]),
         ("anode_diagnostics", "Read compiler errors, warnings and toolchain availability.", json!({"limit":limit}), vec![]),
-        ("anode_build", "Request a build of saved project files with a context revision. Requires approval in Anode; returns a job handle.", json!({"context_revision":string,"request_id":string}), vec!["context_revision","request_id"]),
-        ("anode_job_status", "Inspect an Anode build job and its attributed output.", json!({"job_id":string}), vec!["job_id"]),
-        ("anode_job_cancel", "Cancel an agent terminal job. Existing build subprocesses do not yet support cancellation.", json!({"job_id":string}), vec!["job_id"]),
         ("anode_project_templates", "List Anode's built-in project templates, runtimes and generated files.", json!({}), vec![]),
         ("anode_project_create", "Create a new Anode firmware project under ~/Documents/Anode from a template or custom files, optionally initialize git, and open it in the IDE.", json!({"name":string,"template_id":string,"files":{"type":"object","additionalProperties":{"type":"string"}},"init_git":{"type":"boolean","default":false},"open":{"type":"boolean","default":true}}), vec!["name"]),
         ("anode_project_open", "Open an existing project folder in Anode and switch the workspace to it.", json!({"path":string}), vec!["path"]),
@@ -92,7 +88,7 @@ pub(crate) fn schemas() -> Vec<Value> {
     definitions.into_iter().map(|(name, description, properties, required)| json!({
         "name":name,"description":description,
         "inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}
-    })).collect()
+    })).chain(anode_core::mcp::tools()).collect()
 }
 
 #[cfg(test)]

@@ -36,9 +36,46 @@ are separate release work.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
 ```
+
+## Command line and agents
+
+The same binary works without a window. `anode-core` has no GUI dependency, so
+a headless machine can build just the CLI with
+`cargo build --release -p anode-core`, which produces `anode-cli`.
+
+```sh
+anode devices
+anode identify
+anode flash --micropython --yes
+anode run main.py --yes
+anode doctor --board esp32-s3-generic
+```
+
+With one board attached the device can be left out. Add `--json` for a single
+machine-readable document on stdout. `anode --help` lists every command.
+
+To give a coding agent the hardware tools, register the MCP server:
+
+```json
+{ "mcpServers": { "anode": { "command": "anode", "args": ["mcp"] } } }
+```
+
+An agent starts with read-only access. Change that in **Settings → Agent →
+Hardware access**, or from a terminal:
+
+```sh
+anode policy supervised
+anode grant --for 2h --operations identify,flash,exec
+```
+
+`supervised` asks you to approve each action in the Anode window, once or always.
+Settings lists what you always allow and lets you revoke it. `grant` lets
+the named actions run on one board without asking until it expires. These checks
+guard against accidents. They do not confine an agent that can already run shell
+commands. See the [agent interface](docs/agent-interface-spec.md).
 
 ## Boards
 

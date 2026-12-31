@@ -110,7 +110,7 @@ tool service.
 
 | Tool | Purpose | Safety / Lease Behavior |
 | --- | --- | --- |
-| `anode_board_status` | Returns active port, resolved `BoardDef`, confidence, runtime, and toolchain readiness. | Read-only. |
+| `anode_devices` | Lists attached boards with the evidence for each identification, runtime, tool readiness and lease. Replaces `anode_board_status`. | Read-only. |
 | `anode_build` | Runs `arduino-cli`, `pio`, or `idf.py` compile and streams structured compiler errors back to the agent. | No serial port required; safe to run anytime. |
 | `anode_run` / `anode_upload` | Runs the open script or uploads the project using `src/device.rs`. | Acquires `PortLeases` (`src/hardware.rs`); fails fast with a clear message if the REPL or a `FlashPanel` owns the port. |
 | `anode_repl_eval` | Sends a short expression to the board REPL and returns stdout/traceback. | Acquires `PortLeases`; gated by user permission. |

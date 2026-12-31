@@ -129,11 +129,8 @@ fn run_mpremote(port_path: &str, sub_args: &[&str]) -> MpremoteResult {
             stderr: missing_tool(Tool::Mpremote),
         };
     };
-    let output = command
-        .args(["connect", port_path])
-        .args(sub_args)
-        .stdin(Stdio::null())
-        .output();
+    command.args(["connect", port_path]).args(sub_args);
+    let output = crate::control::output(&mut command, 512 * 1024);
 
     match output {
         Ok(out) => MpremoteResult {
@@ -182,8 +179,15 @@ fn volume_roots() -> Vec<PathBuf> {
 /// Detect a connected CircuitPython board by its hallmark: a mounted USB
 /// drive named CIRCUITPY containing boot_out.txt (board name + CP version).
 pub fn detect_circuitpython() -> CircuitPythonDrive {
-    for root in volume_roots() {
-        let mount = root.join("CIRCUITPY");
+    let drives: std::collections::BTreeSet<_> = volume_roots()
+        .into_iter()
+        .map(|p| p.join("CIRCUITPY"))
+        .filter(|p| p.join("boot_out.txt").is_file())
+        .collect();
+    if drives.len() != 1 {
+        return Default::default();
+    }
+    for mount in drives {
         let boot_out = mount.join("boot_out.txt");
         if !boot_out.exists() {
             continue;
@@ -248,7 +252,18 @@ pub fn circuitpython_deploy(
         .and_then(|name| name.to_str())
         .ok_or_else(|| "invalid file name".to_string())?;
     let dest = mount.join(safe_name);
-    std::fs::write(&dest, code).map_err(|error| error.to_string())?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    std::io::Write::write_all(
+        &mut opts.open(&dest).map_err(|e| e.to_string())?,
+        code.as_bytes(),
+    )
+    .map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().to_string())
 }
 
@@ -455,6 +470,15 @@ impl FlashRequest {
 
 /// Download (or take) a firmware image and write it to the board.
 pub fn flash_firmware(request: FlashRequest, emit: &mut dyn FnMut(DeviceEvent)) -> FlashOutcome {
+    flash_guarded(request, emit, None, |_| Ok(()))
+}
+
+pub fn flash_guarded(
+    request: FlashRequest,
+    emit: &mut dyn FnMut(DeviceEvent),
+    mount: Option<&Path>,
+    mut before_write: impl FnMut(&Path) -> Result<(), String>,
+) -> FlashOutcome {
     let FlashRequest {
         ref port_path,
         board,
@@ -524,13 +548,24 @@ pub fn flash_firmware(request: FlashRequest, emit: &mut dyn FnMut(DeviceEvent)) 
         }
     };
 
-    write_firmware(&request, firmware, emit)
+    if let Err(e) = before_write(firmware) {
+        return FlashOutcome::failed(e);
+    }
+    write_firmware(
+        &request,
+        firmware,
+        mount,
+        &mut || before_write(firmware),
+        emit,
+    )
 }
 
 /// Write an image that is already on disk, using the board's flash method.
 fn write_firmware(
     request: &FlashRequest,
     firmware: &Path,
+    mount: Option<&Path>,
+    before_retry: &mut dyn FnMut() -> Result<(), String>,
     emit: &mut dyn FnMut(DeviceEvent),
 ) -> FlashOutcome {
     let board = request.board;
@@ -540,9 +575,19 @@ fn write_firmware(
             port_path,
             crate::esp::FlashPlan::full_image(request.chip(), request.native_usb),
             firmware,
+            before_retry,
             emit,
         ),
         FlashMethod::MassStorage { volume, marker } => {
+            if let Some(path) = mount {
+                return match copy_image(firmware, path) {
+                    Ok(_) => {
+                        progress!(emit, "[OK] Firmware copied to {}", path.display());
+                        FlashOutcome::ok()
+                    }
+                    Err(e) => FlashOutcome::failed(e.to_string()),
+                };
+            }
             copy_to_boot_volume(volume, marker, firmware, emit)
         }
         FlashMethod::DfuUtil => write_with_dfu_util(firmware, emit),
@@ -563,6 +608,7 @@ fn write_with_esptool(
     port_path: &str,
     plan: crate::esp::FlashPlan,
     firmware: &Path,
+    before_retry: &mut dyn FnMut() -> Result<(), String>,
     emit: &mut dyn FnMut(DeviceEvent),
 ) -> FlashOutcome {
     progress!(
@@ -592,6 +638,9 @@ fn write_with_esptool(
                 plan.baud,
                 slower.baud
             );
+            if let Err(e) = before_retry() {
+                return FlashOutcome::failed(e);
+            }
             match esptool_write(port_path, &slower, firmware, emit) {
                 Ok(()) => {
                     progress!(
@@ -661,6 +710,17 @@ fn esptool_write(
 }
 
 /// Copy an image onto a bootloader volume the board mounts as a disk.
+fn copy_image(image: &Path, mount: &Path) -> std::io::Result<u64> {
+    let mut input = std::fs::File::open(image)?;
+    let name = image
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("missing firmware filename"))?;
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(mount.join(name))?;
+    std::io::copy(&mut input, &mut out)
+}
 fn copy_to_boot_volume(
     volume: Option<&'static str>,
     marker: &'static str,
@@ -690,7 +750,7 @@ fn copy_to_boot_volume(
         1 => {
             let dest = &found[0];
             let name = firmware.file_name().unwrap_or_default().to_string_lossy();
-            match std::fs::copy(firmware, dest.join(&*name)) {
+            match copy_image(firmware, dest) {
                 Ok(_) => {
                     progress!(emit, "[OK] Copied {name} to {}", dest.display());
                     progress!(
@@ -838,39 +898,43 @@ pub fn settle_after_flash(
     runtime: Runtime,
     emit: &mut dyn FnMut(DeviceEvent),
 ) -> bool {
+    let result = settle_report(port_path, runtime, emit);
+    result.port_returned
+        && (runtime != Runtime::MicroPython
+            || result.confirmed
+            || toolchain::locate(Tool::Mpremote) == toolchain::Location::Missing)
+}
+#[derive(serde::Serialize)]
+pub struct Settle {
+    pub port_returned: bool,
+    pub running_firmware: Option<String>,
+    pub confirmed: bool,
+    pub note: String,
+}
+pub fn settle_report(
+    port_path: &str,
+    runtime: Runtime,
+    emit: &mut dyn FnMut(DeviceEvent),
+) -> Settle {
     progress!(emit, "Waiting for the board to restart…");
-    if !wait_for_port(port_path, REAPPEAR_TIMEOUT) {
-        progress!(
-            emit,
-            "The board has not come back on {port_path} yet. If it stays away, unplug it and \
-             connect it again."
-        );
-        return false;
-    }
-    if runtime != Runtime::MicroPython {
-        progress!(emit, "[OK] {port_path} is back");
-        return true;
-    }
-    if toolchain::locate(Tool::Mpremote) == toolchain::Location::Missing {
-        progress!(
-            emit,
-            "[OK] {port_path} is back. Install mpremote to have Anode confirm the firmware booted."
-        );
-        return true;
-    }
-    match running_firmware(port_path) {
-        Some(description) => {
-            progress!(emit, "[OK] {description} is running on {port_path}");
-            true
-        }
-        None => {
-            progress!(
-                emit,
-                "{port_path} is back, but it did not answer a REPL prompt. Tap RESET, then open \
-                 the REPL to check."
-            );
-            false
-        }
+    let returned = wait_for_port(port_path, REAPPEAR_TIMEOUT);
+    let mut firmware = None;
+    let note = if !returned {
+        format!("The board has not come back on {port_path} yet. Reconnect it or press RESET.")
+    } else if runtime != Runtime::MicroPython {
+        format!("[OK] {port_path} is back")
+    } else if toolchain::locate(Tool::Mpremote) == toolchain::Location::Missing {
+        format!("[OK] {port_path} is back. Install mpremote to confirm the firmware booted.")
+    } else {
+        firmware = running_firmware(port_path);
+        match &firmware{Some(f)=>format!("[OK] {f} is running on {port_path}"),None=>format!("{port_path} is back, but it did not answer a REPL prompt. Tap RESET, then open the REPL.")}
+    };
+    progress!(emit, "{note}");
+    Settle {
+        port_returned: returned,
+        confirmed: returned && (firmware.is_some() || runtime != Runtime::MicroPython),
+        running_firmware: firmware,
+        note,
     }
 }
 
@@ -941,10 +1005,22 @@ fn temporary_transfer_file(ext: &str) -> Result<tempfile::TempPath, String> {
 fn http_get(url: &str) -> Result<Vec<u8>, String> {
     let curl = toolchain::locate_executable("curl")
         .ok_or_else(|| "curl is not installed, so firmware cannot be downloaded".to_string())?;
-    let output = Command::new(curl)
-        .args(["-fsSL", "--connect-timeout", "15", "--max-time", "300", url])
-        .stdin(Stdio::null())
-        .output()
+    let mut command = Command::new(curl);
+    command.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--max-filesize",
+        "67108864",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "300",
+        url,
+    ]);
+    let output = crate::control::output(&mut command, 64 * 1024 * 1024)
         .map_err(|error| error.to_string())?;
     if !output.status.success() {
         return Err(format!(
@@ -1104,12 +1180,19 @@ pub fn run_streaming(
     command: &mut Command,
     emit: &mut dyn FnMut(DeviceEvent),
 ) -> Result<CommandOutcome, String> {
+    crate::control::check()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| error.to_string())?;
+    let _tracked = crate::control::track(&child);
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let mut tail = String::new();
@@ -1118,7 +1201,15 @@ pub fn run_streaming(
         let errors = sender.clone();
         let out = scope.spawn(move || forward_process_lines(stdout, sender));
         let err = scope.spawn(move || forward_process_lines(stderr, errors));
-        for line in receiver {
+        loop {
+            if crate::control::check().is_err() {
+                crate::control::kill(&mut child);
+            }
+            let line = match receiver.recv_timeout(Duration::from_millis(50)) {
+                Ok(l) => l,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(_) => break,
+            };
             tail.push_str(&line);
             tail.push('\n');
             // Preserve a useful tail without retaining the entire process log.
@@ -1137,7 +1228,16 @@ pub fn run_streaming(
         let err = err.join().map_err(|_| "Error reader stopped".to_string())?;
         out.and(err).map_err(|error| error.to_string())
     });
-    let status = child.wait().map_err(|error| error.to_string())?;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if crate::control::check().is_err() {
+            crate::control::kill(&mut child);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    crate::control::check()?;
     read_result?;
     Ok(CommandOutcome { status, tail })
 }
@@ -1340,7 +1440,8 @@ pub struct DeviceFileEntry {
     pub name: String,
     pub path: String,
     pub is_directory: bool,
-    pub size: u64,
+    /// `None` for a directory, and when mpremote did not say.
+    pub size: Option<u64>,
 }
 
 pub fn device_fs_ls(port_path: &str, remote_path: &str) -> Result<Vec<DeviceFileEntry>, String> {
@@ -1348,40 +1449,48 @@ pub fn device_fs_ls(port_path: &str, remote_path: &str) -> Result<Vec<DeviceFile
     if !result.success {
         return Err(result.error());
     }
-    let mut entries = Vec::new();
-    for line in result.stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("Listing") || trimmed.contains("files)") {
-            continue;
-        }
-        let is_directory = trimmed.ends_with('/');
-        let name = trimmed
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .to_string();
-        if name.is_empty() {
-            continue;
-        }
-        entries.push(DeviceFileEntry {
-            name,
-            path: trimmed.to_string(),
-            is_directory,
-            size: 0,
-        });
-    }
-    Ok(entries)
+    Ok(parse_fs_ls(&result.stdout, remote_path))
 }
 
-pub fn device_fs_cat(port_path: &str, remote_path: &str) -> Result<String, String> {
-    let result = run_mpremote(port_path, &["fs", "cat", remote_path]);
-    if result.success {
-        Ok(result.stdout)
-    } else {
-        Err(result.error())
-    }
+/// Read `mpremote fs ls`: an `ls :/` header, then a right-aligned size, one
+/// space and the name, with `/` after a directory. A name may contain spaces.
+pub fn parse_fs_ls(text: &str, remote_path: &str) -> Vec<DeviceFileEntry> {
+    let folder = remote_path.trim_end_matches('/');
+    text.lines()
+        .filter_map(|line| {
+            let line = line.trim_end_matches('\r');
+            let (size, name) = line.trim_start().split_once(' ')?;
+            let size: u64 = size.parse().ok()?;
+            let is_directory = name.ends_with('/');
+            let name = name.trim_end_matches('/');
+            (!name.is_empty()).then(|| DeviceFileEntry {
+                name: name.to_string(),
+                path: format!("{folder}/{name}"),
+                is_directory,
+                size: (!is_directory).then_some(size),
+            })
+        })
+        .collect()
 }
+
+/// Read a text file from the board.
+///
+/// Copied rather than printed: `fs cat` goes through a console that turns every
+/// line ending into CRLF, so what was read could not be written back unchanged.
+pub fn device_fs_cat(port_path: &str, remote_path: &str) -> Result<String, String> {
+    let copy = temporary_transfer_file(".txt")?;
+    let result = run_mpremote(
+        port_path,
+        &["fs", "cp", remote_path, copy.to_string_lossy().as_ref()],
+    );
+    if !result.success {
+        return Err(result.error());
+    }
+    let bytes = std::fs::read(&copy).map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|_| NOT_TEXT.to_string())
+}
+
+pub const NOT_TEXT: &str = "This file is not UTF-8 text";
 
 pub fn device_fs_put(port_path: &str, local_path: &Path, remote_path: &str) -> Result<(), String> {
     let result = run_mpremote(
@@ -1398,6 +1507,13 @@ pub fn device_fs_put(port_path: &str, local_path: &Path, remote_path: &str) -> R
     } else {
         Err(result.error())
     }
+}
+
+/// Make a directory on the board. An existing one is the usual reason this
+/// fails, and a real failure shows up in the copy that follows.
+pub fn device_fs_mkdir(port_path: &str, path: &str) {
+    let path = path.trim_start_matches([':', '/']);
+    let _ = run_mpremote(port_path, &["fs", "mkdir", &format!(":{path}")]);
 }
 
 pub fn device_fs_rm(port_path: &str, remote_path: &str) -> Result<(), String> {
@@ -1429,6 +1545,25 @@ pub fn probe_runtime(port_path: &str) -> Option<Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_listing_separates_sizes_from_names() {
+        let text = include_str!("../tests/fixtures/mpremote/v1.28.0/fs-ls.txt");
+        let entries = parse_fs_ls(text, ":/");
+        let found: Vec<_> = entries
+            .iter()
+            .map(|e| (e.path.as_str(), e.is_directory, e.size))
+            .collect();
+        assert_eq!(found.len(), 8, "the header is not a file");
+        assert!(found.contains(&(":/main.py", false, Some(707))));
+        assert!(found.contains(&(":/empty.txt", false, Some(0))));
+        assert!(found.contains(&(":/dir", true, None)));
+        assert!(found.contains(&(":/my notes.txt", false, Some(6))));
+        assert_eq!(
+            parse_fs_ls("ls :/lib\n   1 a.py\n", ":/lib")[0].path,
+            ":/lib/a.py"
+        );
+    }
 
     #[test]
     fn parallel_transfers_have_independent_files_and_cleanup() {

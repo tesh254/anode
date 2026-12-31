@@ -221,6 +221,9 @@ fn collect_files(
             }
             continue;
         }
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
         let Some(language) = language_for_file(name) else {
             continue;
         };

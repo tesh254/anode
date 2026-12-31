@@ -20,6 +20,13 @@ fn main() {
     if let Some(code) = anode::agent::run_connection_check_if_requested() {
         std::process::exit(code);
     }
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|s| !s.starts_with("-psn_"))
+    {
+        std::process::exit(anode_core::cli::run());
+    }
+    anode::hardware_client::start();
     gpui_kit::application()
         .with_assets(anode::assets::AppAssets)
         .run(|cx| {
@@ -51,6 +58,11 @@ fn main() {
             anode::theme::apply(cx);
 
             cx.on_action(quit);
+            cx.on_app_quit(|_| {
+                anode_core::service::desktop::closing();
+                async {}
+            })
+            .detach();
             register_workspace_actions(cx);
 
             let bounds = gpui_kit::Bounds::<gpui_kit::Pixels> {

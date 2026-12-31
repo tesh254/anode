@@ -285,6 +285,7 @@ pub(crate) struct Conversation {
     pub(crate) user_disconnected: bool,
     pub(crate) auto_attempted: bool,
     terminal_jobs: HashMap<String, jobs::TerminalJob>,
+    hardware: std::sync::Arc<std::sync::Mutex<Option<anode_core::transport::Connection>>>,
 }
 
 impl Default for Conversation {
@@ -304,6 +305,7 @@ impl Default for Conversation {
             user_disconnected: false,
             auto_attempted: false,
             terminal_jobs: HashMap::new(),
+            hardware: Default::default(),
         }
     }
 }
@@ -328,6 +330,7 @@ impl Conversation {
     }
 
     pub(crate) fn disconnect(&mut self) {
+        self.hardware = Default::default();
         self.permissions.clear(); // Dropped replies resolve as cancelled in the client.
         self.tool_requests.clear();
         self.connection = None;
@@ -607,7 +610,7 @@ pub(crate) struct AgentService {
     conversations: HashMap<(ProviderId, PathBuf), Conversation>,
     archived_chats: Vec<SavedChat>,
     root: Option<PathBuf>,
-    pub(super) job: Option<BuildJob>,
+
     pub(super) disk_revisions: HashMap<PathBuf, String>,
     pub(super) conflicts: HashMap<PathBuf, String>,
     pub(super) output_start: u64,
@@ -619,14 +622,6 @@ impl Default for AgentService {
     }
 }
 
-pub(super) struct BuildJob {
-    id: String,
-    request_id: String,
-    project: PathBuf,
-    cursor: u64,
-    result: Option<Result<(), String>>,
-}
-
 impl AgentService {
     pub(crate) fn with_registry(registry: Registry) -> Self {
         Self {
@@ -635,7 +630,7 @@ impl AgentService {
             conversations: HashMap::new(),
             archived_chats: Vec::new(),
             root: None,
-            job: None,
+
             disk_revisions: HashMap::new(),
             conflicts: HashMap::new(),
             output_start: 0,

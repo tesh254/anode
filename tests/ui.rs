@@ -132,6 +132,69 @@ async fn the_cog_opens_settings_as_its_own_screen(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn hardware_access_is_chosen_in_settings_and_revokes_grants(cx: &mut TestAppContext) {
+    let (handle, _workspace) = open_workspace(cx);
+    let policy = config_directory().join("anode/agent-policy.json");
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&policy).unwrap()).unwrap()
+    };
+    anode_core::service::policy::grant(
+        "usb:test",
+        &["flash".to_string()],
+        std::time::Duration::from_secs(60),
+    )
+    .unwrap();
+    assert_eq!(read()["mode"], "autonomous");
+    cx.run_until_parked();
+    click(cx, handle, "activity-settings");
+    // Agent is the second page in the navigation.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("settings-navigation").click("0-1", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut access = window.within("agent-hardware-access");
+        // A grant is neither choice, so neither may look selected.
+        assert_eq!(access.find(0usize).checked(), Some(false));
+        assert_eq!(access.find(1usize).checked(), Some(false));
+        access.click(1usize, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(read()["mode"], "supervised");
+    assert_eq!(read()["devices"], serde_json::json!({}));
+
+    // An "Allow always" answer is listed with its own way back.
+    let mut remembered = read();
+    remembered["always"] = serde_json::json!({"usb:test":["exec","device_fs.read"]});
+    std::fs::write(&policy, remembered.to_string()).unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.within("settings-navigation").click("0-1", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    click(cx, handle, "revoke-usb:test");
+    assert_eq!(read()["always"], serde_json::json!({}));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("revoke-usb:test").is_none());
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut access = window.within("agent-hardware-access");
+        assert_eq!(access.find(1usize).checked(), Some(true));
+        access.click(0usize, cx);
+    })
+    .unwrap();
+    assert_eq!(read()["mode"], "read_only");
+}
+
+#[gpui_kit::test]
 async fn a_legacy_layout_without_agent_still_switches_from_board_to_chat(cx: &mut TestAppContext) {
     use gpui_kit::component::dock::{
         DockAreaState, DockPlacement, DockState, PanelInfo, PanelState,

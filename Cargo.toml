@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "Native hardware programming IDE for MicroPython and Arduino"
 
+[workspace]
+members = ["anode-core"]
+resolver = "2"
+
 [dependencies]
+anode-core = { path = "anode-core" }
 # Arduino sketches and native projects need the C/C++ grammars alongside
 # Python; CMake and TOML cover the project files those builds are configured
 # with (`CMakeLists.txt`, `platformio.ini`).

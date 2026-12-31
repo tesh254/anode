@@ -10,7 +10,7 @@ use crate::device::{self, DeviceEvent, FirmwareSource};
 use crate::esp;
 use crate::profiles::{self, CircuitPythonDrive, Confidence, ExecutionProfile, WorkspaceLayout};
 use crate::project::{self, Language, ProjectFile, ProjectKind};
-use crate::repl::{self, ReplConnection, ReplEvent};
+use crate::repl::{self, ReplEvent};
 use crate::settings::{BottomMode, Settings};
 use crate::toolchain::{self, Tool, ToolStatus};
 
@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use std::path::PathBuf;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -157,6 +157,9 @@ pub struct Workspace {
 
     // Connection state.
     pub ports: Vec<PortIdentity>,
+    pub(crate) hardware_generations: std::collections::HashMap<String, u64>,
+    pub(crate) hardware_host: String,
+    pending_firmware: Option<FirmwareSource>,
     pub selected_port: String,
     pub available_profiles: Vec<ExecutionProfile>,
     pub active_profile: Option<ExecutionProfile>,
@@ -179,7 +182,7 @@ pub struct Workspace {
     _tools_task: Option<Task<()>>,
 
     // REPL state.
-    pub repl_connection: Option<ReplConnection>,
+    pub repl_connection: Option<crate::hardware_client::RemoteRepl>,
     pub repl_connected: bool,
     pub repl_output: String,
     pub repl_input: Entity<InputState>,
@@ -205,6 +208,10 @@ pub struct Workspace {
 
     // Background device work: progress lines and completion.
     device_events: Option<Receiver<BackgroundOutcome>>,
+    device_sender: Option<Sender<BackgroundOutcome>>,
+    /// The board a program started by Run is on, so Stop still reaches it if
+    /// another port is selected meanwhile.
+    running_program: Option<serde_json::Value>,
     device_work_project: Option<PathBuf>,
     pub device_busy: bool,
     /// Where the running job has got to, read from its own output, so a long
@@ -241,6 +248,7 @@ pub struct Workspace {
 
     // Background port polling task.
     _poll_task: Option<Task<()>>,
+    _delivery_task: Option<Task<()>>,
 
     pub(crate) _subscriptions: Vec<Subscription>,
 }
@@ -308,6 +316,9 @@ impl Workspace {
             editor_file: None,
             editor_syncing: false,
             ports: Vec::new(),
+            hardware_generations: Default::default(),
+            hardware_host: String::new(),
+            pending_firmware: None,
             selected_port: String::new(),
             available_profiles: Vec::new(),
             active_profile: None,
@@ -336,6 +347,8 @@ impl Workspace {
             log_scroll: ScrollHandle::new(),
             next_log_id: 1,
             device_events: None,
+            device_sender: None,
+            running_program: None,
             device_work_project: None,
             device_busy: false,
             device_progress: None,
@@ -352,9 +365,11 @@ impl Workspace {
             pending_open_path: None,
             needs_editor_sync: false,
             _poll_task: None,
+            _delivery_task: None,
             _subscriptions: vec![editor_subscription, repl_subscription],
         };
         this.start_port_polling(cx);
+        this.start_background_delivery(window, cx);
         this.start_agent_poll(cx);
         this._subscriptions
             .push(cx.on_app_quit(|this, cx| this.agents.shutdown(cx)));
@@ -364,11 +379,56 @@ impl Workspace {
 
     // -- Port polling --------------------------------------------------------
 
+    /// Serve the hardware host's requests and ask for a frame while there is
+    /// output to deliver. This cannot wait for a render: macOS stops drawing a
+    /// covered window, and an agent asking for approval is usually running in
+    /// the terminal that covers it.
+    fn start_background_delivery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._delivery_task = Some(cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let alive = this.update_in(cx, |this, window, cx| {
+                this.host_requests(window, cx);
+                if this.device_events.is_some() || this.repl_events.is_some() {
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        }));
+    }
+
     /// Poll serial ports every second, auto-detect the board, and keep the
     /// runtime profile in step.
     fn start_port_polling(&mut self, cx: &mut Context<Self>) {
         self._poll_task = Some(
             cx.spawn(async move |this, cx: &mut gpui_kit::AsyncApp| loop {
+                if crate::hardware_client::enabled() {
+                    let snapshot = cx
+                        .background_spawn(async { crate::hardware_client::snapshot() })
+                        .await;
+                    if this
+                        .update(cx, |this, cx| {
+                            if let Ok((v, h)) = snapshot {
+                                this.apply_host(v, h, cx)
+                            } else if !this.hardware_generations.is_empty() {
+                                this.apply_host(
+                                    serde_json::json!({"devices":[]}),
+                                    "unavailable".into(),
+                                    cx,
+                                );
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    continue;
+                }
                 let (ports, drive) = cx
                     .background_spawn(async {
                         (list_serial_ports(), device::detect_circuitpython())
@@ -398,6 +458,10 @@ impl Workspace {
     }
 
     pub fn refresh_ports(&mut self, cx: &mut Context<Self>) {
+        if crate::hardware_client::enabled() {
+            self.poll_host(cx);
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let (ports, drive) = cx
                 .background_spawn(async { (list_serial_ports(), device::detect_circuitpython()) })
@@ -421,7 +485,7 @@ impl Workspace {
 
     /// Apply a discovery snapshot. Returns whether anything the UI draws
     /// changed, so a quiet tick costs no frame.
-    fn apply_port_snapshot(
+    pub(crate) fn apply_port_snapshot(
         &mut self,
         ports: Vec<PortIdentity>,
         drive: CircuitPythonDrive,
@@ -443,10 +507,10 @@ impl Workspace {
             });
         let now = now_millis();
         if crate::hardware::remember_connections(
-            &mut self.settings.recent_boards,
+            &mut self.settings.device.recent_boards,
             &self.ports,
             &ports,
-            &self.settings.board_overrides,
+            &self.settings.device.board_overrides,
             now,
         ) {
             self.settings.save();
@@ -568,7 +632,7 @@ impl Workspace {
         profiles::detect_profiles(port, &board, self.circuit_python_drive.as_ref())
     }
 
-    fn rebuild_profiles_for(&mut self, port: &PortIdentity) {
+    pub(crate) fn rebuild_profiles_for(&mut self, port: &PortIdentity) {
         self.available_profiles = self.detect_profiles_for(port);
         if let Some(profile) = profiles::select_best_profile(&self.available_profiles) {
             self.settings.last_profile_id = profile.id.clone();
@@ -780,17 +844,9 @@ impl Workspace {
             }
             self.repl_disconnect();
         }
-        let lease = match self.port_leases.acquire(&key) {
-            Ok(lease) => lease,
-            Err(error) => {
-                if deliberate {
-                    self.add_log(LogKind::Warn, error);
-                }
-                return;
-            }
-        };
+        let mut target = self.target(port);
+        target["deliberate"] = serde_json::json!(deliberate);
         let path = port.path.clone();
-        let attempts = if deliberate { 7 } else { 2 };
         self.chip_probes.insert(key.clone(), ChipProbe::Running);
         if deliberate {
             self.add_log(LogKind::Info, format!("Identifying the chip on {path}"));
@@ -798,8 +854,15 @@ impl Workspace {
         self._chip_probe_task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let _lease = lease;
-                    esp::probe(&path, attempts, &mut |_| {})
+                    let v =
+                        crate::hardware_client::run(None, "devices.identify", target, &mut |_| {})
+                            .map_err(esp::ProbeError::Failed)?;
+                    if v["device"]["chip"]["state"] == "silent" {
+                        Err(esp::ProbeError::NoAnswer("No bootloader response".into()))
+                    } else {
+                        serde_json::from_value(v["device"]["chip"].clone())
+                            .map_err(|e| esp::ProbeError::Failed(e.to_string()))
+                    }
                 })
                 .await;
             _ = this.update(cx, |this, cx| {
@@ -948,7 +1011,11 @@ impl Workspace {
     /// so the toolchain list reflects the new state without another command.
     pub fn install_tool(&mut self, tool: Tool) {
         self.add_log(LogKind::Install, format!("Installing {}…", tool.name()));
-        self.spawn_device_work(move |emit| toolchain::install(tool, emit));
+        self.submit_hardware(
+            "toolchain.install",
+            serde_json::json!({"tool":tool.id()}),
+            false,
+        );
     }
 
     /// Install the `arduino-cli` core the active board compiles with.
@@ -974,11 +1041,23 @@ impl Workspace {
     // -- Logging -------------------------------------------------------------
 
     pub fn add_log(&mut self, kind: LogKind, message: impl Into<SharedString>) {
+        let message = message.into();
+        anode_core::service::desktop::log(
+            match kind {
+                LogKind::Info => "info",
+                LogKind::Warn => "warn",
+                LogKind::Error => "error",
+                LogKind::Ok => "ok",
+                LogKind::Install => "install",
+                LogKind::Flash => "flash",
+            },
+            &message,
+        );
         self.log_entries.push(LogEntry {
             id: self.next_log_id,
             kind,
             time: chrono::Local::now().format("%H:%M:%S").to_string().into(),
-            message: message.into(),
+            message,
             project: self.project_path.clone(),
         });
         // Bound the log so a chatty flash session can't grow it forever.
@@ -1387,198 +1466,75 @@ impl Workspace {
         if !self.save_file(&file, true) {
             return;
         }
+        if self.device_busy {
+            self.add_log(LogKind::Warn, "Another device operation is still running");
+            return;
+        }
         self.add_log(LogKind::Info, format!("Running {} on {port}", file.name));
-        self.spawn_device_work(move |emit| device::run_code(&port, &file.content, emit));
-    }
-
-    /// Compile the project without touching the board.
-    pub fn build_project(&mut self) {
-        let runtime = self.active_runtime();
-        if runtime.is_interpreted() {
-            self.add_log(
-                LogKind::Warn,
-                format!(
-                    "{} runs source directly; there is nothing to build",
-                    runtime.label()
-                ),
-            );
-            return;
-        }
-        let Some(project_path) = self.project_path.clone() else {
-            self.add_log(LogKind::Warn, "Open a project folder first");
-            return;
-        };
-        if let Some(missing) = self.first_missing_tool() {
-            return self.report_missing_tool(missing);
-        }
-        self.save_all_files();
-
-        match (runtime, self.project_kind) {
-            (Runtime::Arduino, _) => {
-                let Some(fqbn) = self.require_fqbn() else {
-                    return;
-                };
-                self.add_log(LogKind::Info, format!("Compiling for {fqbn}"));
-                self.spawn_build_work(move |emit| {
-                    device::arduino_compile(&project_path, &fqbn, emit)
-                });
-            }
-            (Runtime::Native, ProjectKind::EspIdf) => {
-                let Some(target) = self.require_idf_target() else {
-                    return;
-                };
-                self.add_log(LogKind::Info, format!("Building with ESP-IDF for {target}"));
-                self.spawn_build_work(move |emit| device::idf_build(&project_path, &target, emit));
-            }
-            (Runtime::Native, _) => {
-                let environment = self.platformio_environments.first().cloned();
-                self.add_log(LogKind::Info, "Building with PlatformIO");
-                self.spawn_build_work(move |emit| {
-                    device::platformio_build(&project_path, environment.as_deref(), emit)
-                });
-            }
-            _ => {}
+        let target = self.selected_port_identity().map(|port| self.target(&port));
+        self.submit_hardware(
+            "device.exec",
+            serde_json::json!({"code":file.content,"until_stopped":true}),
+            true,
+        );
+        if self.device_busy {
+            self.running_program = target;
         }
     }
-
-    /// Put the project on the board, whichever runtime it uses.
-    pub fn upload_project(&mut self) {
-        match self.active_runtime() {
-            Runtime::CircuitPython => {
-                let files: Vec<ProjectFile> = self
-                    .project_files
-                    .iter()
-                    .filter(|file| file.language.is_device_source())
-                    .cloned()
-                    .collect();
-                if files.is_empty() {
-                    self.add_log(LogKind::Warn, "This project has no Python files");
-                    return;
-                }
-                self.deploy_circuit_python(files);
-            }
-            Runtime::MicroPython => self.upload_micropython(),
-            Runtime::Arduino => self.upload_arduino(),
-            Runtime::Native => self.upload_native(),
-        }
-    }
-
-    fn upload_micropython(&mut self) {
-        let files: Vec<ProjectFile> = self
-            .project_files
-            .iter()
-            .filter(|file| file.language.is_device_source())
-            .cloned()
-            .collect();
-        if files.is_empty() {
-            self.add_log(LogKind::Warn, "This project has no Python files");
-            return;
-        }
-        let Some(port) = self.require_port() else {
-            return;
-        };
-        if let Some(missing) = self.first_missing_tool() {
-            return self.report_missing_tool(missing);
-        }
-        self.save_all_files();
-        let total = files.len();
-        self.add_log(LogKind::Info, format!("Uploading {total} files to {port}"));
-        self.spawn_device_work(move |emit| {
-            for file in &files {
-                device::upload_code(&port, &file.name, &file.content, emit)?;
-            }
-            emit(DeviceEvent::Progress(format!(
-                "[OK] {total} files are on the board"
-            )));
-            Ok(())
-        });
-    }
-
-    fn upload_arduino(&mut self) {
-        let Some(project_path) = self.project_path.clone() else {
-            self.add_log(LogKind::Warn, "Open a sketch folder first");
-            return;
-        };
-        let Some(port) = self.require_port() else {
-            return;
-        };
-        if let Some(missing) = self.first_missing_tool() {
-            return self.report_missing_tool(missing);
-        }
-        let Some(fqbn) = self.require_fqbn() else {
-            return;
-        };
-        self.save_all_files();
-        self.add_log(LogKind::Info, format!("Uploading to {port} for {fqbn}"));
-        self.spawn_device_work(move |emit| {
-            device::arduino_upload(&port, &project_path, &fqbn, emit)
-        });
-    }
-
-    fn upload_native(&mut self) {
-        let Some(project_path) = self.project_path.clone() else {
-            self.add_log(LogKind::Warn, "Open a project folder first");
-            return;
-        };
-        let Some(port) = self.require_port() else {
-            return;
-        };
-        if let Some(missing) = self.first_missing_tool() {
-            return self.report_missing_tool(missing);
-        }
-        self.save_all_files();
-        if self.project_kind == ProjectKind::EspIdf {
-            let Some(target) = self.require_idf_target() else {
+    fn submit_hardware(&mut self, m: &'static str, mut p: serde_json::Value, needs_device: bool) {
+        if needs_device && p["device_key"].is_null() {
+            let Some(port) = self.selected_port_identity() else {
+                self.add_log(LogKind::Warn, "Connect a board first");
                 return;
             };
-            self.add_log(LogKind::Info, format!("Flashing {target} with ESP-IDF"));
-            self.spawn_device_work(move |emit| {
-                device::idf_flash(&project_path, &target, &port, emit)
+            let target = self.target(&port);
+            p["device_key"] = target["device_key"].clone();
+            p["generation"] = target["generation"].clone();
+        }
+        p["runtime"] = serde_json::json!(self.active_runtime());
+        p["board_id"] = serde_json::json!(self.active_board().map(|b| b.id));
+        let root = self.project_path.clone();
+        self.spawn_work(false, move |emit| {
+            crate::hardware_client::run(root.as_deref(), m, p, emit).map(|_| ())
+        });
+    }
+    pub fn build_project(&mut self) {
+        if self.project_path.is_none() {
+            self.add_log(LogKind::Warn, "Open a project folder first");
+            return;
+        }
+        self.save_all_files();
+        self.submit_hardware("project.build", serde_json::json!({}), false)
+    }
+    pub fn upload_project(&mut self) {
+        if self.project_path.is_none() {
+            self.add_log(LogKind::Warn, "Open a project folder first");
+            return;
+        }
+        self.save_all_files();
+        self.submit_hardware("project.upload", serde_json::json!({}), true)
+    }
+    fn deploy_circuit_python(&mut self, files: Vec<ProjectFile>) {
+        let names: Vec<_> = files.iter().map(|f| &f.relative).collect();
+        self.save_all_files();
+        self.submit_hardware("project.upload", serde_json::json!({"files":names}), true)
+    }
+    pub fn stop_code(&mut self) {
+        if let Some(target) = self.running_program.clone() {
+            // The run owns the background channel and reports its own end, so
+            // this only has something to say if it could not be stopped.
+            let failed = self.device_sender.clone();
+            self.add_log(LogKind::Info, "Stopping the program…");
+            std::thread::spawn(move || {
+                let stopped = crate::hardware_client::run(None, "device.stop", target, &mut |_| {});
+                if let (Err(error), Some(failed)) = (stopped, failed) {
+                    let _ = failed.send(BackgroundOutcome::Progress(format!("[ERROR] {error}")));
+                }
             });
             return;
         }
-        let environment = self.platformio_environments.first().cloned();
-        self.add_log(
-            LogKind::Info,
-            format!("Uploading to {port} with PlatformIO"),
-        );
-        self.spawn_device_work(move |emit| {
-            device::platformio_upload(&project_path, environment.as_deref(), &port, emit)
-        });
+        self.submit_hardware("device.stop", serde_json::json!({}), true)
     }
-
-    fn deploy_circuit_python(&mut self, files: Vec<ProjectFile>) {
-        let drive = self.circuit_python_drive.clone().unwrap_or_default();
-        if !drive.present {
-            self.add_log(
-                LogKind::Warn,
-                "No CIRCUITPY drive is mounted. Reconnect the board, or flash CircuitPython first.",
-            );
-            return;
-        }
-        self.save_all_files();
-        let total = files.len();
-        self.add_log(LogKind::Info, format!("Copying {total} files to CIRCUITPY"));
-        self.spawn_device_work(move |emit| {
-            for file in &files {
-                let written = device::circuitpython_deploy(&drive, &file.name, &file.content)?;
-                emit(DeviceEvent::Progress(format!("Copied {written}")));
-            }
-            emit(DeviceEvent::Progress(format!(
-                "[OK] {total} files copied; the board restarts code.py on its own"
-            )));
-            Ok(())
-        });
-    }
-
-    pub fn stop_code(&mut self) {
-        let Some(port) = self.require_port() else {
-            return;
-        };
-        self.add_log(LogKind::Warn, "Stopping the running program");
-        self.spawn_device_work(move |emit| device::stop_code(&port, emit));
-    }
-
     /// Where the running device job has got to, when its output said.
     pub fn flash_phase(&self) -> Option<esp::Progress> {
         self.device_progress.clone()
@@ -1605,38 +1561,13 @@ impl Workspace {
     ///
     /// The REPL holds the same serial port, so a flash takes it away and puts
     /// it back rather than refusing until the user disconnects by hand.
-    pub fn flash_firmware(&mut self, source: FirmwareSource) {
-        let Some(request) = self.flash_request(source) else {
-            self.add_log(LogKind::Warn, "Select a board first");
-            return;
-        };
+    pub(crate) fn flash_confirmed(&mut self, target: serde_json::Value) {
         if self.repl_connected {
             self.repl_disconnect();
             self.repl_resumes_after_work = true;
         }
-        let runtime = self.active_runtime();
-        let port = request.port_path.clone();
-        self.add_log(
-            LogKind::Info,
-            format!(
-                "Flashing {} · {}",
-                request.board.name,
-                request.image_label()
-            ),
-        );
-        self.spawn_device_work(move |emit| {
-            let outcome = device::flash_firmware(request, emit);
-            if !outcome.success {
-                return Err(outcome.message());
-            }
-            // A board that writes correctly and then does not come back is
-            // still a failed flash from where the user sits, so say what
-            // happened next rather than stopping at "written".
-            device::settle_after_flash(&port, runtime, emit);
-            Ok(())
-        });
+        self.submit_hardware("firmware.flash", target, true);
     }
-
     // -- Preconditions -------------------------------------------------------
 
     /// The selected port, or a log line saying why there isn't one.
@@ -1648,59 +1579,6 @@ impl Workspace {
         Some(self.selected_port.clone())
     }
 
-    fn require_fqbn(&mut self) -> Option<String> {
-        let board = self.active_board()?;
-        match self.fqbn_for(board) {
-            Some(fqbn) => Some(fqbn),
-            None => {
-                self.add_log(
-                    LogKind::Error,
-                    format!(
-                        "{} has no Arduino board name in Anode. Set one in the board panel.",
-                        board.name
-                    ),
-                );
-                None
-            }
-        }
-    }
-
-    fn require_idf_target(&mut self) -> Option<String> {
-        let board = self.active_board();
-        match board.and_then(|board| board.idf_target()) {
-            Some(target) => Some(target.to_string()),
-            None => {
-                self.add_log(
-                    LogKind::Error,
-                    "ESP-IDF only builds for Espressif chips. Select an Espressif board, or build with PlatformIO.",
-                );
-                None
-            }
-        }
-    }
-
-    fn first_missing_tool(&self) -> Option<Tool> {
-        // ESP-IDF and PlatformIO are alternatives for a native build, so a
-        // missing one is only fatal when the other is missing too.
-        let missing = self.missing_tools();
-        if self.active_runtime() == Runtime::Native {
-            let has_either =
-                self.is_tool_available(Tool::PlatformIo) || self.is_tool_available(Tool::EspIdf);
-            if has_either {
-                return None;
-            }
-            return missing.into_iter().next();
-        }
-        missing.into_iter().next()
-    }
-
-    fn report_missing_tool(&mut self, tool: Tool) {
-        self.add_log(
-            LogKind::Error,
-            format!("{} is not installed. {}", tool.name(), tool.install_hint()),
-        );
-    }
-
     /// Run device I/O on a background thread; its progress lines and result
     /// are drained back onto the UI thread by `drain_background_events`.
     fn spawn_device_work(
@@ -1708,14 +1586,6 @@ impl Workspace {
         work: impl FnOnce(&mut dyn FnMut(DeviceEvent)) -> Result<(), String> + Send + 'static,
     ) {
         self.spawn_work(true, work);
-    }
-
-    fn spawn_build_work(
-        &mut self,
-        work: impl FnOnce(&mut dyn FnMut(DeviceEvent)) -> Result<(), String> + Send + 'static,
-    ) {
-        // Compilation uses saved project files and must not take the REPL's serial lease.
-        self.spawn_work(false, work);
     }
 
     fn spawn_work(
@@ -1746,6 +1616,7 @@ impl Workspace {
         };
         let (sender, receiver) = std::sync::mpsc::channel::<BackgroundOutcome>();
         self.device_events = Some(receiver);
+        self.device_sender = Some(sender.clone());
         self.device_work_project = self.project_path.clone();
         self.device_busy = true;
         let recovery_context = uses_port.then(|| self.recovery_context());
@@ -1763,6 +1634,9 @@ impl Workspace {
     /// Deliver background progress and results to the log. Called from render
     /// and from the poll tick, so results arrive even between user actions.
     pub fn drain_background_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(src) = self.pending_firmware.take() {
+            self.confirm_firmware(src, window, cx);
+        }
         let mut changed = false;
         if let Some(path) = self.pending_open_path.take() {
             self.open_project_from_drain(path, cx);
@@ -1797,7 +1671,6 @@ impl Workspace {
                     changed = true;
                 }
                 BackgroundOutcome::Finished(result, context) => {
-                    self.agent_build_finished(result.clone());
                     if let Some(context) = context {
                         if let Err(error) = &result {
                             self.device_recovery =
@@ -1826,6 +1699,8 @@ impl Workspace {
                     self.device_busy = false;
                     self.device_progress = None;
                     self.device_events = None;
+                    self.device_sender = None;
+                    self.running_program = None;
                     finished = true;
                     changed = true;
                     break;
@@ -1911,7 +1786,7 @@ impl Workspace {
                 .and_then(|paths| paths.into_iter().next());
             if let Some(path) = picked {
                 _ = this.update(cx, |this, cx| {
-                    this.flash_firmware(FirmwareSource::LocalFile(path));
+                    this.pending_firmware = Some(FirmwareSource::LocalFile(path));
                     cx.notify();
                 });
             }
@@ -1957,21 +1832,12 @@ impl Workspace {
         if self.repl_connected {
             return;
         }
-        let key = self
-            .selected_port_identity()
-            .map(|port| crate::hardware::device_key(&port))
-            .unwrap_or_else(|| port.replace("/dev/tty.", "/dev/cu."));
-        let lease = match self.port_leases.acquire(&key) {
-            Ok(lease) => lease,
-            Err(error) => {
-                self.device_recovery =
-                    crate::recovery::RecoveryIssue::from_error(self.recovery_context(), &error);
-                self.add_log(LogKind::Warn, error);
-                return;
-            }
+        let Some(identity) = self.selected_port_identity() else {
+            return;
         };
+        let target = self.target(&identity);
         self.repl_output.clear();
-        match ReplConnection::open_exclusive(&port, lease) {
+        match crate::hardware_client::RemoteRepl::open(&target) {
             Ok((connection, events)) => {
                 self.repl_connection = Some(connection);
                 self.repl_events = Some(events);
@@ -2191,26 +2057,8 @@ fn unique_directory(base: &std::path::Path, name: &str) -> PathBuf {
 /// List serial ports as `PortIdentity`s. Runs on the calling thread; the
 /// caller is the poll task, so the macOS IOKit enumeration cost lands off the
 /// render path.
-fn list_serial_ports() -> Result<Vec<PortIdentity>, String> {
-    Ok(crate::hardware::canonical_ports(
-        serialport::available_ports()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .map(|info| match info.port_type {
-                serialport::SerialPortType::UsbPort(usb) => PortIdentity {
-                    path: info.port_name.clone(),
-                    vendor_id: Some(format!("{:04x}", usb.vid)),
-                    product_id: Some(format!("{:04x}", usb.pid)),
-                    manufacturer: usb.manufacturer.clone(),
-                    serial_number: usb.serial_number.clone(),
-                },
-                _ => PortIdentity {
-                    path: info.port_name.clone(),
-                    ..Default::default()
-                },
-            })
-            .collect(),
-    ))
+pub fn list_serial_ports() -> Result<Vec<PortIdentity>, String> {
+    crate::hardware::enumerate_ports().map(crate::hardware::canonical_ports)
 }
 
 #[cfg(test)]

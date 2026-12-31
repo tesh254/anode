@@ -2,27 +2,19 @@
 //! `partialize` in `src/lib/store.ts`, saved to the user's config dir.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub recent_projects: Vec<RecentProject>,
     pub shell_log_visible: bool,
-    pub selected_port: String,
+    #[serde(flatten)]
+    pub device: anode_core::settings::DeviceSettings,
     pub repl_visible: bool,
     /// Combined bottom panel: 'shell' | 'repl' | 'hidden'
     pub bottom_mode: BottomMode,
     pub auto_connect: bool,
     pub last_port_path: String,
-    pub last_profile_id: String,
-    /// Manual board choices keyed by a port's serial number (or path).
-    pub board_overrides: std::collections::HashMap<String, String>,
-    /// Replacement `arduino-cli` FQBNs, keyed by catalog board id. Cores
-    /// rename boards between releases, so the catalog's value is a default
-    /// the user can correct without waiting for an Anode update.
-    pub fqbn_overrides: std::collections::HashMap<String, String>,
-    pub recent_boards: Vec<crate::hardware::RecentBoard>,
     pub panel_layout: Option<gpui_kit::component::dock::DockAreaState>,
     /// Local agent transcripts. ACP credentials, sessions, grants, and tool
     /// output handles stay with each provider and are never written here.
@@ -55,15 +47,11 @@ impl Default for Settings {
         Settings {
             recent_projects: Vec::new(),
             shell_log_visible: true,
-            selected_port: String::new(),
+            device: Default::default(),
             repl_visible: false,
             bottom_mode: BottomMode::Shell,
             auto_connect: true,
             last_port_path: String::new(),
-            last_profile_id: String::new(),
-            board_overrides: Default::default(),
-            fqbn_overrides: Default::default(),
-            recent_boards: Vec::new(),
             panel_layout: None,
             agent_chats: Vec::new(),
             agent_provider: None,
@@ -94,13 +82,18 @@ impl Settings {
     }
 }
 
-pub fn settings_path() -> Option<PathBuf> {
-    std::env::var_os("ANODE_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::config_dir().map(|dir| dir.join("anode")))
-        .map(|dir| dir.join("settings.json"))
+pub use anode_core::settings::settings_path;
+impl std::ops::Deref for Settings {
+    type Target = anode_core::settings::DeviceSettings;
+    fn deref(&self) -> &Self::Target {
+        &self.device
+    }
 }
-
+impl std::ops::DerefMut for Settings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.device
+    }
+}
 impl Settings {
     pub fn load() -> Self {
         let Some(path) = settings_path() else {

@@ -1,0 +1,11 @@
+#!/bin/sh
+echo "esptool $*" >>"$CALLS"
+case "$*" in
+*flash-id*) cat "$FIXTURE" ;;
+*write-flash*)
+  echo 'Writing at 0x0 (50 %)'
+  sleep 0.4
+  echo 'Hash of data verified'
+  ;;
+*) echo 'esptool v5.2.0' ;;
+esac

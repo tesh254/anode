@@ -1,0 +1,18 @@
+pub mod boards;
+pub mod cli;
+mod control;
+pub mod device;
+pub mod diagnosis;
+pub mod esp;
+pub mod hardware;
+pub mod leases;
+pub mod mcp;
+pub mod profiles;
+pub mod project;
+pub mod recovery;
+mod render;
+pub mod repl;
+pub mod service;
+pub mod settings;
+pub mod toolchain;
+pub mod transport;

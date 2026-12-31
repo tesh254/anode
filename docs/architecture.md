@@ -1,8 +1,10 @@
 # Native application architecture
 
-Anode is one Rust application. GPUI owns the window and retained editor
-entities; device work runs on background threads and sends progress back to the
-UI.
+Anode is two crates. `anode-core` owns the hardware and has no GUI dependency:
+it holds the board catalog, the tool drivers, the hardware host, the CLI and the
+MCP server. `anode` is the GPUI application. It owns the window and retained
+editor entities, and it reaches the hardware through the same host protocol the
+CLI and agents use.
 
 ## Source map
 
@@ -12,17 +14,22 @@ UI.
 | `src/lib.rs` | Application modules |
 | `build.rs` | Rasterize `assets/app-icon.svg` into the embedded icon PNG |
 | `src/assets.rs` | Embedded brand SVGs, default and application-specific icons |
-| `src/boards.rs` | The board catalog: chips, runtimes, flash methods, USB detection |
-| `src/toolchain.rs` | External tools: what each board needs, where they are, installing them |
-| `src/profiles.rs` | Which runtime a port executes, and the workspace each runtime needs |
-| `src/project.rs` | Project files, project-kind detection and templates |
-| `src/device.rs` | mpremote, esptool, arduino-cli, PlatformIO, ESP-IDF, firmware downloads |
+| `anode-core/src/boards.rs` | The board catalog: chips, runtimes, flash methods, USB detection |
+| `anode-core/src/toolchain.rs` | External tools: what each board needs, where they are, installing them |
+| `anode-core/src/profiles.rs` | Which runtime a port executes, and the workspace each runtime needs |
+| `anode-core/src/project.rs` | Project files, project-kind detection and templates |
+| `anode-core/src/device.rs` | mpremote, esptool, arduino-cli, PlatformIO, ESP-IDF, firmware downloads |
 | `src/workspace_state.rs` | Project/editor state, USB polling, runtime dispatch and shared commands |
 | `src/views/` | Workspace shell, the Board panel, and the Output and REPL consoles |
 | `src/panels/` | Dockable tools, the board catalog browser, per-board jobs and persisted layouts |
-| `src/hardware.rs` | Physical device identity, connection history and shared port leases |
-| `src/repl.rs` | Interactive serial connection and reader/writer threads |
-| `src/recovery.rs` | Connection-failure classification and runtime/board recovery guidance |
+| `anode-core/src/hardware.rs` | Physical device identity, connection history and shared port leases |
+| `anode-core/src/repl.rs` | Interactive serial connection and reader/writer threads |
+| `anode-core/src/recovery.rs`, `diagnosis.rs` | Failure classification and runtime/board recovery guidance |
+| `anode-core/src/leases.rs` | Kernel-held locks that keep two processes off one board |
+| `anode-core/src/service/` | The hardware host: devices, jobs, policy, REPL sessions, desktop approvals |
+| `anode-core/src/transport.rs` | Host election and JSON-RPC over a Unix socket or Windows named pipe |
+| `anode-core/src/cli.rs`, `render.rs`, `mcp.rs` | The command line, its terminal output, and the MCP server |
+| `src/hardware_client.rs` | The window as a client of the host, and its approval prompts |
 | `src/settings.rs` | Configuration JSON and recent projects/devices |
 | `src/theme.rs` | Neutral light/dark surfaces, green commands, and the console palette |
 | `scripts/bundle-macos.sh` | Release build, `.icns`, Info.plist and development signing |
@@ -46,6 +53,24 @@ A profile pairs a port with a runtime. The board decides which runtimes exist;
 generic fallbacks keep all four reachable on an unidentified board. A mounted
 CIRCUITPY drive outranks every USB guess, because it is the board telling us
 directly. A manual pick survives re-detection until the board itself changes.
+
+## The hardware host
+
+Exactly one process at a time is the host, elected by a lock on `host.lock` in
+the runtime directory. The window takes that role when it can. If a daemon got
+there first the window is its client, shows **Daemon host** in the status area,
+and takes over when the daemon exits. A CLI or MCP call that finds no host
+starts one, which stops after 15 idle minutes.
+
+Long operations are jobs owned by the host, so one outlives the client that
+asked for it. Leases sit below that, in the kernel, and are released however
+their holder dies. A program that takes no lease, such as `screen`, can still
+hold a port without appearing in `anode leases`.
+
+An agent's access is set by `anode/agent-policy.json`. No socket method can
+change it. In `supervised` mode a request from an agent opens a prompt in the
+window; with no window it is refused. The reasoning, and what differs from the
+design, is in the [agent interface](agent-interface-spec.md).
 
 ## Firmware and builds
 
@@ -137,11 +162,9 @@ history.
   from the connected board and enter it when prompted. Only the intended board
   should be in that mode; multiple mounted volumes are rejected.
 - Physical USB attach/reconnect and firmware writes still need hardware
-  validation. The UI is verified by launching the application and rendering
-  every panel, including with a simulated attached board; it is not covered by
-  automated UI tests, because `gpui-kit`'s `test-support` feature cannot
-  currently resolve (`proptest` requires `rand_xorshift ^0.5`, which has no
-  stable release).
+  validation. `tests/ui.rs` drives the main window headlessly, and
+  `anode-core/tests/protocol.rs` drives the host, CLI and MCP server against
+  stand-in tools; neither proves anything about a physical board.
 - macOS is the validated development platform; other platforms need build and
   packaging validation.
 
@@ -182,7 +205,7 @@ from the presence of a binary. `src/agent/install.rs` runs `npm install -g` and
 the provider's sign-in as managed child processes and streams their output into
 the page, so a failure is visible instead of disappearing into a terminal.
 OpenCode's sign-in is an interactive picker and is opened in the Terminal panel
-instead. The **Agent** page covers automatic connection and transcript history;
+instead. The **Agent** page covers automatic connection, hardware access and transcript history;
 **Diagnostics** shows the current session's transport log.
 
 The connected conversation and engineering tools are specified in

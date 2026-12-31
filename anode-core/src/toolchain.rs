@@ -240,7 +240,7 @@ impl ToolStatus {
 /// Directories to search beyond `PATH`. A GUI process started from the Dock
 /// inherits a minimal `PATH` that usually omits Homebrew and pip's user
 /// install directory, which is exactly where these tools land.
-fn extra_search_dirs() -> Vec<PathBuf> {
+pub fn extra_search_dirs() -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
@@ -276,7 +276,7 @@ fn extra_search_dirs() -> Vec<PathBuf> {
 
 /// A GUI-launched child needs the same tool locations used for discovery,
 /// including Node for npm adapters whose launcher uses `/usr/bin/env node`.
-pub(crate) fn subprocess_path(executable: &Path) -> Option<std::ffi::OsString> {
+pub fn subprocess_path(executable: &Path) -> Option<std::ffi::OsString> {
     let inherited = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .unwrap_or_default();
@@ -296,8 +296,10 @@ pub fn locate_executable(binary: &str) -> Option<PathBuf> {
     let from_path = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
         .unwrap_or_default();
-    from_path
+    std::env::var_os("ANODE_TOOL_STUB_DIR")
+        .map(PathBuf::from)
         .into_iter()
+        .chain(from_path)
         .chain(extra_search_dirs())
         .map(|dir| dir.join(binary))
         .find(|candidate| is_executable(candidate))

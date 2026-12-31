@@ -897,7 +897,7 @@ impl Workspace {
 
     /// Replacing firmware wipes whatever is on the board, so name the board,
     /// the image and the consequence before doing it.
-    fn confirm_firmware(
+    pub(crate) fn confirm_firmware(
         &mut self,
         source: FirmwareSource,
         window: &mut Window,
@@ -911,12 +911,21 @@ impl Workspace {
         };
         let workspace = cx.weak_entity();
         let title = format!("Flash {} to {}?", request.image_label(), board.name);
-        let detail = flash_detail(&request);
+        let Some(port) = self.selected_port_identity() else {
+            return;
+        };
+        let (target, detail) = match crate::hardware_client::preview(self.target(&port), &request) {
+            Ok(v) => v,
+            Err(e) => {
+                self.add_log(crate::LogKind::Error, e);
+                return;
+            }
+        };
         let preparation = board.flash.preparation();
 
         window.open_dialog(cx, move |dialog, _, _| {
             let workspace = workspace.clone();
-            let source = source.clone();
+            let target = target.clone();
             dialog
                 .title(title.clone())
                 .child(
@@ -939,7 +948,7 @@ impl Workspace {
                                 .on_click(move |_, window, cx| {
                                     window.close_dialog(cx);
                                     _ = workspace.update(cx, |workspace, cx| {
-                                        workspace.flash_firmware(source.clone());
+                                        workspace.flash_confirmed(target.clone());
                                         cx.notify();
                                     });
                                 }),
@@ -1093,6 +1102,7 @@ pub(crate) fn flash_method_label(method: FlashMethod) -> String {
 /// the confirmation is the one place the user sees them — the chip that will
 /// be written, where the image lands, how fast, and that the board's own files
 /// go with it.
+#[cfg(test)]
 pub(crate) fn flash_detail(request: &crate::device::FlashRequest) -> Vec<String> {
     let board = request.board;
     let mut detail = vec![format!("Board: {} · {}", board.name, board.chip.label())];

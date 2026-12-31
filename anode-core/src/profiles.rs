@@ -9,7 +9,8 @@
 use crate::boards::{self, BoardDef, BoardMatch, PortIdentity, Runtime};
 
 /// How sure we are that a profile is the right one for the port.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Confidence {
     /// The board was identified, or the board itself told us (a mounted
     /// CIRCUITPY drive, a REPL that answered).
@@ -22,7 +23,7 @@ pub enum Confidence {
 /// authoritative CircuitPython signal and outranks USB-descriptor guesses —
 /// a bare ESP32-S3 looks identical to MicroPython over USB, but a mounted
 /// CIRCUITPY drive only ever means CircuitPython.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CircuitPythonDrive {
     pub present: bool,
     pub mount_path: Option<String>,
@@ -31,7 +32,7 @@ pub struct CircuitPythonDrive {
 }
 
 /// One runtime choice for a port.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ExecutionProfile {
     pub id: String,
     pub runtime: Runtime,

@@ -11,7 +11,7 @@ use super::Tool;
 use crate::boards::{self, BoardDef, FlashMethod, PortIdentity, Runtime};
 use crate::device::{self, DeviceEvent, FirmwareSource};
 use crate::hardware::{device_key, PortLeases, RecentBoard};
-use crate::views::{board_groups, flash_detail, BoardItem};
+use crate::views::{board_groups, BoardItem};
 use crate::workspace_state::Workspace;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
@@ -36,14 +36,14 @@ use std::time::Duration;
 enum Job {
     /// Boxed: a request carries the chip report, which is far larger than the
     /// other variant and would otherwise set the size of every `Job`.
-    Firmware(Box<device::FlashRequest>),
+    Firmware(Box<device::FlashRequest>, serde_json::Value),
     Upload,
 }
 
 impl Job {
     fn description(&self) -> String {
         match self {
-            Job::Firmware(request) => format!("Flashing {}", request.image_label()),
+            Job::Firmware(request, _) => format!("Flashing {}", request.image_label()),
             Job::Upload => "Uploading the project".into(),
         }
     }
@@ -278,13 +278,24 @@ impl FlashPanel {
         let target = (device_key(&port), port.path.clone(), board.id.to_string());
         let panel = cx.weak_entity();
         let title = format!("Flash {} to {}?", request.image_label(), board.name);
-        let detail = flash_detail(&request);
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let (params, detail) =
+            match crate::hardware_client::preview(owner.read(cx).target(&port), &request) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.result = Some(Err(e));
+                    cx.notify();
+                    return;
+                }
+            };
         let preparation = board.flash.preparation();
 
         window.open_dialog(cx, move |dialog, _, _| {
             let panel = panel.clone();
             let target = target.clone();
-            let request = request.clone();
+            let request = request.clone();let params=params.clone();
             dialog
                 .title(title.clone())
                 .child(
@@ -310,7 +321,7 @@ impl FlashPanel {
                                     }) && this.board_id.as_deref()
                                         == Some(target.2.as_str());
                                     if unchanged {
-                                        this.start(Job::Firmware(Box::new(request)), cx);
+                                        this.start(Job::Firmware(Box::new(request),params.clone()), cx);
                                     } else {
                                         this.result = Some(Err(
                                             "The board on this port changed. Check the model and try again."
@@ -346,43 +357,15 @@ impl FlashPanel {
             board: Some(board),
         });
         let workspace = owner.read(cx);
-        let files = workspace.project_files.clone();
+        let target = workspace.target(&port);
         let project = workspace.project_path.clone();
-        let fqbn = workspace.fqbn_for(board);
-
-        if matches!(job, Job::Upload) && project.is_none() {
-            self.result = Some(Err("Open a project folder before uploading.".into()));
-            cx.notify();
-            return;
-        }
-
-        let lease = match self.leases.acquire(&device_key(&port)) {
-            Ok(lease) => lease,
-            Err(error) => {
-                self.result = Some(Err(error));
-                cx.notify();
+        if matches!(job, Job::Upload) {
+            if project.is_none() {
+                self.result = Some(Err("Open a project folder before uploading".into()));
                 return;
             }
-        };
-        // A bootloader volume has no serial identity, so only one such write
-        // may run at a time even across different board panels.
-        let volume_lease = match (&job, board.flash) {
-            (Job::Firmware(_), FlashMethod::MassStorage { volume, .. }) => {
-                let key = format!("anode:volume:{}", volume.unwrap_or("any"));
-                match self.leases.acquire(&key) {
-                    Ok(lease) => Some(lease),
-                    Err(_) => {
-                        self.result = Some(Err(
-                            "Another board is using the bootloader volume right now.".into(),
-                        ));
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
-            _ => None,
-        };
-
+            owner.update(cx, |w, _| w.save_all_files());
+        }
         let (sender, receiver) = std::sync::mpsc::channel();
         self.log.clear();
         self.log.push(format!("{} · {}", board.name, port.path));
@@ -393,16 +376,20 @@ impl FlashPanel {
         let spawned = std::thread::Builder::new()
             .name(format!("anode-device-{}", self.record.key))
             .spawn(move || {
-                let _lease = lease;
-                let _volume_lease = volume_lease;
                 let mut emit = |event: DeviceEvent| {
                     let DeviceEvent::Progress(message) = event;
                     let _ = sender.send(JobEvent::Progress(message));
                 };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_job(
-                        job, board, runtime, &port.path, project, files, fqbn, &mut emit,
-                    )
+                    let (m, p) = match job {
+                        Job::Firmware(_, p) => ("firmware.flash", p),
+                        Job::Upload => {
+                            let mut p = target;
+                            p["runtime"] = serde_json::json!(runtime);
+                            ("project.upload", p)
+                        }
+                    };
+                    crate::hardware_client::run(project.as_deref(), m, p, &mut emit).map(|_| ())
                 }))
                 .unwrap_or_else(|_| {
                     Err(
@@ -471,54 +458,6 @@ impl FlashPanel {
             cx.notify();
         }
         !self.is_busy()
-    }
-}
-
-/// The work itself, on the worker thread. A free function so the closure that
-/// crosses the thread boundary captures only plain data.
-#[allow(clippy::too_many_arguments)]
-fn run_job(
-    job: Job,
-    board: &'static BoardDef,
-    runtime: Runtime,
-    port_path: &str,
-    project: Option<std::path::PathBuf>,
-    files: Vec<crate::project::ProjectFile>,
-    fqbn: Option<String>,
-    emit: &mut dyn FnMut(DeviceEvent),
-) -> Result<(), String> {
-    match job {
-        Job::Firmware(request) => {
-            let outcome = device::flash_firmware(*request, emit);
-            if !outcome.success {
-                return Err(outcome.message());
-            }
-            device::settle_after_flash(port_path, runtime, emit);
-            Ok(())
-        }
-        Job::Upload if runtime == Runtime::Arduino => {
-            let project = project.ok_or("Open a sketch folder before uploading.")?;
-            let fqbn =
-                fqbn.ok_or_else(|| format!("{} has no Arduino board name in Anode.", board.name))?;
-            device::arduino_upload(port_path, &project, &fqbn, emit)
-        }
-        Job::Upload => {
-            let python: Vec<_> = files
-                .iter()
-                .filter(|file| file.language.is_device_source())
-                .collect();
-            if python.is_empty() {
-                return Err("This project has no Python files to upload.".into());
-            }
-            for file in &python {
-                device::upload_code(port_path, &file.name, &file.content, emit)?;
-            }
-            emit(DeviceEvent::Progress(format!(
-                "[OK] {} files are on the board",
-                python.len()
-            )));
-            Ok(())
-        }
     }
 }
 

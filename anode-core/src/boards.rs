@@ -20,7 +20,8 @@ use std::collections::HashMap;
 // ---------------------------------------------------------------------------
 
 /// The runtime a board executes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Runtime {
     MicroPython,
     CircuitPython,
@@ -91,7 +92,10 @@ impl Architecture {
 /// The silicon a board is built on. Boards sharing a chip share a firmware
 /// variant and a flashing procedure, which is what makes this the grouping
 /// key for an ambiguous USB descriptor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum Chip {
     Esp8266,
     Esp32,
@@ -339,7 +343,7 @@ impl FlashMethod {
 /// sit behind the same USB-UART bridge or the same silicon vendor's native
 /// USB. Only the first can identify a board; the second narrows it to a chip
 /// family and nothing more.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct UsbId {
     pub vid: &'static str,
     pub pid: Option<&'static str>,
@@ -2034,7 +2038,8 @@ pub fn boards_for_runtime(runtime: Runtime) -> Vec<&'static BoardDef> {
 // ---------------------------------------------------------------------------
 
 /// The fields of a serial port that identify a board.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PortIdentity {
     pub path: String,
     pub vendor_id: Option<String>,
@@ -2059,11 +2064,10 @@ pub fn port_key(port: &PortIdentity) -> String {
 /// that are not Espressif at all. Only the chip itself can settle it, so this
 /// list marks the ports worth asking rather than guessing about.
 const BRIDGE_VENDORS: &[&str] = &[
-    // Silicon Labs CP210x
-    "10c4", // WCH CH340, CH9102, CH343
-    "1a86", // FTDI
-    "0403", // Prolific PL2303
-    "067b",
+    "10c4", // Silicon Labs CP210x
+    "1a86", // WCH CH340, CH9102, CH343
+    "0403", // FTDI
+    "067b", // Prolific PL2303
 ];
 
 /// True when this port is a USB-UART bridge rather than a chip's own USB.

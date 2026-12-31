@@ -1,0 +1,28 @@
+#!/bin/sh
+echo "mpremote $*" >>"$CALLS"
+case "$*" in
+*'fs cp :'*)
+  # $4 and $5 are "cp" and the source. Behaves as mpremote 1.28 does.
+  case "$5" in
+  *missing*) echo "mpremote: cp: ${5#:}: No such file or directory." >&2; exit 1 ;;
+  *binary*) printf '\377\376' >"$6" ;;
+  *) printf 'one\ntwo' >"$6" ;;
+  esac
+  ;;
+*'fs cat'*) printf 'one\r\ntwo' ;;
+*exec*) echo 'MicroPython 1.24.1' ;;
+*run*)
+  if grep -q raise "$4"; then
+    echo 'before the error'
+    echo 'Traceback (most recent call last):'
+    echo 'ValueError: boom'
+    exit 1
+  fi
+  if grep -q forever "$4"; then
+    echo 'tick'
+    sleep 60
+  fi
+  echo 'hello from fixture'
+  ;;
+*) echo 'mpremote 1.24' ;;
+esac

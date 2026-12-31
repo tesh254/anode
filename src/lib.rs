@@ -2,19 +2,20 @@
 
 pub mod agent;
 pub mod assets;
-pub mod boards;
-pub mod device;
-pub mod esp;
-pub mod hardware;
+pub mod hardware_client;
+pub use anode_core::boards;
+pub use anode_core::device;
+pub use anode_core::esp;
+pub use anode_core::hardware;
 pub(crate) mod panels;
-pub mod profiles;
-pub mod project;
+pub use anode_core::profiles;
+pub use anode_core::project;
 pub(crate) mod recovery;
-pub mod repl;
+pub use anode_core::repl;
 pub mod settings;
 pub(crate) mod terminal;
 pub mod theme;
-pub mod toolchain;
+pub use anode_core::toolchain;
 pub mod views;
 pub mod workspace_state;
 

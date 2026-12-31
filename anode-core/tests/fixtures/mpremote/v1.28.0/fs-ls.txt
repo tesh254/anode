@@ -1,0 +1,9 @@
+ls :/
+        3597 .hidden.py
+           6 my notes.txt
+       72039 big.txt
+           0 dir/
+           0 empty.txt
+          35 uni.txt
+         139 boot.py
+         707 main.py

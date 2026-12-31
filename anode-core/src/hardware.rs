@@ -2,10 +2,9 @@
 use crate::boards::{self, PortIdentity};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
 
 /// Stable across macOS tty/cu aliases and USB port renumbering when a serial is present.
-pub(crate) fn device_key(port: &PortIdentity) -> String {
+pub fn device_key(port: &PortIdentity) -> String {
     if let Some(serial) = port
         .serial_number
         .as_deref()
@@ -23,7 +22,7 @@ pub(crate) fn device_key(port: &PortIdentity) -> String {
 
 /// macOS enumerates both callout and dial-in aliases. Keep one entry per
 /// physical device and prefer the callout path for development tools.
-pub(crate) fn canonical_ports(ports: Vec<PortIdentity>) -> Vec<PortIdentity> {
+pub fn canonical_ports(ports: Vec<PortIdentity>) -> Vec<PortIdentity> {
     let mut unique = std::collections::BTreeMap::<String, PortIdentity>::new();
     for port in ports {
         let key = device_key(&port);
@@ -42,22 +41,18 @@ pub(crate) fn canonical_ports(ports: Vec<PortIdentity>) -> Vec<PortIdentity> {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RecentBoard {
-    pub(crate) key: String,
-    pub(crate) path: String,
-    pub(crate) name: String,
-    pub(crate) board_id: Option<String>,
-    pub(crate) vendor_id: Option<String>,
-    pub(crate) product_id: Option<String>,
-    pub(crate) serial_number: Option<String>,
-    pub(crate) last_connected: u64,
+    pub key: String,
+    pub path: String,
+    pub name: String,
+    pub board_id: Option<String>,
+    pub vendor_id: Option<String>,
+    pub product_id: Option<String>,
+    pub serial_number: Option<String>,
+    pub last_connected: u64,
 }
 
 impl RecentBoard {
-    pub(crate) fn from_port(
-        port: &PortIdentity,
-        overrides: &HashMap<String, String>,
-        now: u64,
-    ) -> Self {
+    pub fn from_port(port: &PortIdentity, overrides: &HashMap<String, String>, now: u64) -> Self {
         let resolved = boards::identify_board(Some(port), overrides);
         Self {
             key: device_key(port),
@@ -82,7 +77,7 @@ impl RecentBoard {
 
 /// Update history only for attach/reconnect, descriptor changes or explicit overrides.
 /// A polling tick never rewrites last-connected times for devices that stayed present.
-pub(crate) fn remember_connections(
+pub fn remember_connections(
     history: &mut Vec<RecentBoard>,
     previous: &[PortIdentity],
     current: &[PortIdentity],
@@ -116,41 +111,25 @@ pub(crate) fn remember_connections(
     changed
 }
 
-/// Shared by workspace commands, REPL and all flash panels.
-#[derive(Clone, Default)]
-pub(crate) struct PortLeases(Arc<Mutex<HashSet<String>>>);
-
-pub(crate) struct PortLease {
-    registry: PortLeases,
-    key: String,
-}
-
-impl PortLeases {
-    pub(crate) fn acquire(&self, key: &str) -> Result<PortLease, String> {
-        let mut ports = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !ports.insert(key.to_string()) {
-            return Err("This board is in use by another panel or the REPL. Finish that operation or disconnect the REPL first.".into());
-        }
-        Ok(PortLease {
-            registry: self.clone(),
-            key: key.to_string(),
+pub use crate::leases::{LeaseRegistry as PortLeases, PortLease};
+pub fn enumerate_ports() -> Result<Vec<PortIdentity>, String> {
+    Ok(serialport::available_ports()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|info| match info.port_type {
+            serialport::SerialPortType::UsbPort(usb) => PortIdentity {
+                path: info.port_name.clone(),
+                vendor_id: Some(format!("{:04x}", usb.vid)),
+                product_id: Some(format!("{:04x}", usb.pid)),
+                manufacturer: usb.manufacturer.clone(),
+                serial_number: usb.serial_number.clone(),
+            },
+            _ => PortIdentity {
+                path: info.port_name.clone(),
+                ..Default::default()
+            },
         })
-    }
-    pub(crate) fn is_busy(&self, key: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(key)
-    }
-}
-impl Drop for PortLease {
-    fn drop(&mut self) {
-        self.registry
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.key);
-    }
+        .collect())
 }
 
 #[cfg(test)]
@@ -262,7 +241,8 @@ mod tests {
     }
     #[test]
     fn port_exclusivity_is_per_physical_board_and_released_on_drop() {
-        let registry = PortLeases::default();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = PortLeases::new(temp.path().join("leases"));
         let first = port("/dev/cu.one", "one");
         let alias = port("/dev/tty.one", "one");
         let lease = registry.acquire(&device_key(&first)).unwrap();

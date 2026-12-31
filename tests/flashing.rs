@@ -24,32 +24,8 @@ fn bench_board_port() -> PortIdentity {
 }
 
 /// What `esptool flash-id` actually printed for that board.
-const BENCH_BOARD_ESPTOOL_OUTPUT: &str = "\
-esptool v5.2.0
-Serial port /dev/cu.usbmodem5B5E1061311:
-Connecting....
-Detecting chip type... ESP32-S3
-Connected to ESP32-S3 on /dev/cu.usbmodem5B5E1061311:
-Chip type:          ESP32-S3 (QFN56) (revision v0.2)
-Features:           Wi-Fi, BT 5 (LE), Dual Core + LP Core, 240MHz, Embedded PSRAM 8MB (AP_3v3)
-Crystal frequency:  40MHz
-MAC:                1c:db:d4:78:54:ec
-Uploading stub flasher...
-Running stub flasher...
-Stub flasher running.
-Changing baud rate to 460800...
-Changed.
-
-Flash Memory Information:
-=========================
-Manufacturer: 68
-Device: 4018
-Detected flash size: 16MB
-Flash type set in eFuse: quad (4 data lines)
-Flash voltage set by eFuse: 3.3V
-
-Hard resetting via RTS pin...
-";
+const BENCH_BOARD_ESPTOOL_OUTPUT: &str =
+    include_str!("../anode-core/tests/fixtures/esptool/v5.2.0/flash-id-esp32s3.txt");
 
 /// The descriptor alone is a dead end, and Anode has to know that rather than
 /// guess a family from the bridge's vendor.

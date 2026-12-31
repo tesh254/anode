@@ -1,4 +1,4 @@
-use super::{tools, BuildJob, Conversation, ToolRequest};
+use super::{tools, Conversation, ToolRequest};
 use crate::workspace_state::Workspace;
 use gpui_kit::{App, AppContext as _, Context};
 use serde_json::{json, Value};
@@ -111,15 +111,15 @@ impl Workspace {
             "port":self.selected_port,"repl_connected":self.repl_connected,
             "device_busy":self.device_busy,
             "port_lease_busy":self.selected_port_identity().is_some_and(|port|self.port_leases.is_busy(&crate::hardware::device_key(&port))),
-            "connection_generation":null,
-            "hardware_execution_enabled":false,
+            "connection_generation":self.selected_port_identity().and_then(|p|self.hardware_generations.get(&crate::hardware::device_key(&p))),
+            "hardware_execution_enabled":crate::hardware_client::enabled(),
             "source_revision":revision(&self.project_files.iter().map(|file| format!("{}:{}", file.relative, revision(&file.content))).collect::<Vec<_>>().join("\n")),
             "files":files,"file_count":self.project_files.len(),
             "external_edit_conflicts":self.agents.conflicts.keys().collect::<Vec<_>>(),
             "toolchain":self.tool_statuses.iter().map(|t| json!({"tool":t.tool.id(),"available":t.is_available(),"detail":t.detail()})).collect::<Vec<_>>(),
             "included_context":["project metadata","board/runtime labels","buffer revisions","toolchain status"],
             "missing_information":["Exact board revision and verified pinout are not established by family-level USB detection"],
-            "execution_policy":"Read tools inspect existing state. Builds require Anode approval. Agent-native shell commands are not sandboxed by Anode."
+            "execution_policy":"Read tools inspect existing state. Hardware tools follow the hardware access setting in Anode Settings. Agent-native shell commands are not sandboxed by Anode."
         });
         context["context_revision"] = json!(revision(&context.to_string()));
         context
@@ -129,7 +129,64 @@ impl Workspace {
         if request.expired() {
             return;
         }
-        if matches!(request.name.as_str(), "anode_build" | "anode_terminal_exec") {
+        if let Ok(method) = anode_core::mcp::method(&request.name, &request.arguments) {
+            if request.name == "anode_job" {
+                if let Some(job) = self.agents.current().and_then(|c| {
+                    c.terminal_jobs
+                        .get(request.arguments["job_id"].as_str().unwrap_or(""))
+                }) {
+                    if method == "jobs.cancel" {
+                        job.cancel()
+                    }
+                    let _ = request
+                        .reply
+                        .send(anode_core::service::envelope(Ok(job.status(32768))));
+                    return;
+                }
+            }
+            let Some(chat) = self
+                .agents
+                .current()
+                .filter(|c| c.state == super::State::Responding)
+            else {
+                let _ = request
+                    .reply
+                    .send(tools::error("disconnected", "No active conversation"));
+                return;
+            };
+            let connection = chat.hardware.clone();
+            let Some(root) = self.project_path.clone() else {
+                let _ = request
+                    .reply
+                    .send(tools::error("project_required", "Open a project first"));
+                return;
+            };
+            std::thread::spawn(move || {
+                let result = (|| {
+                    let mut c = connection.lock().unwrap();
+                    if request.expired() {
+                        return Err(anode_core::service::err("timeout", "Request expired"));
+                    }
+                    if c.is_none() {
+                        *c = Some(anode_core::transport::Connection::connect(
+                            &anode_core::transport::socket(),
+                            "acp",
+                            &root,
+                            false,
+                        )?)
+                    }
+                    let result = c.as_mut().unwrap().call(&method, &request.arguments);
+                    // Forget a host that went away, so the next call reconnects.
+                    if matches!(&result, Err(e) if e["code"] == "host_unavailable") {
+                        *c = None;
+                    }
+                    result
+                })();
+                let _ = request.reply.send(anode_core::service::envelope(result));
+            });
+            return;
+        }
+        if request.name == "anode_terminal_exec" {
             if let Some(conversation) = self
                 .agents
                 .current_mut()
@@ -169,7 +226,7 @@ impl Workspace {
         } else if request.name == "anode_terminal_exec" {
             self.agent_start_terminal(&request.arguments)
         } else {
-            self.agent_start_build(&request.arguments)
+            tools::error("unsupported_operation", "Unknown operation")
         };
         let _ = request.reply.send(result);
         cx.notify();
@@ -211,62 +268,6 @@ impl Workspace {
                 json!({"status":"ok","project_id":root,"context_revision":args["context_revision"],"data":{"job_id":id}})
             }
             Err(error) => tools::error("execution_failed", &error),
-        }
-    }
-
-    fn agent_start_build(&mut self, args: &Value) -> Value {
-        let Some(root) = self.project_path.clone() else {
-            return tools::error("project_required", "Open a project first");
-        };
-        let Some(request_id) = args["request_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 128)
-        else {
-            return tools::error(
-                "invalid_arguments",
-                "request_id is required (1–128 characters)",
-            );
-        };
-        if let Some(job) = &self.agents.job {
-            if job.project == root && job.request_id == request_id {
-                return json!({"status":"ok","data":{"job_id":job.id}});
-            }
-        }
-        if args["context_revision"] != self.agent_context()["context_revision"] {
-            return tools::error(
-                "revision_conflict",
-                "Refresh project context before building",
-            );
-        }
-        if self.device_busy {
-            return tools::error("port_busy", "Another Anode operation is running");
-        }
-        if self.open_tabs.iter().any(|tab| tab.is_dirty) {
-            return tools::error(
-                "revision_conflict",
-                "Save or reconcile unsaved editor buffers before building saved files",
-            );
-        }
-        let cursor = self.log_entries.last().map(|entry| entry.id).unwrap_or(0);
-        self.build_project();
-        if !self.device_busy {
-            return tools::error("build_unavailable", &tools::tail(&self.log_as_text(), 4096));
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        self.agents.job = Some(BuildJob {
-            id: id.clone(),
-            request_id: request_id.into(),
-            project: root,
-            cursor,
-            result: None,
-        });
-        json!({"status":"ok","context_revision":args["context_revision"],
-            "data":{"job_id":id,"inputs":"saved files"}})
-    }
-
-    pub(crate) fn agent_build_finished(&mut self, result: Result<(), String>) {
-        if let Some(job) = self.agents.job.as_mut().filter(|job| job.result.is_none()) {
-            job.result = Some(result);
         }
     }
 
@@ -486,7 +487,7 @@ impl Workspace {
                 "runtime":template.runtime.label(),"files":template.files.iter().map(|(name,_)|name).collect::<Vec<_>>()
             })).collect::<Vec<_>>()})
             }
-            "anode_project_context" | "anode_board_status" => context.clone(),
+            "anode_project_context" => context.clone(),
             "anode_project_files" => {
                 let offset = args["offset"].as_u64().unwrap_or(0) as usize;
                 let count = args["limit"].as_u64().unwrap_or(100).clamp(1, 200) as usize;
@@ -632,41 +633,6 @@ impl Workspace {
                     .unwrap_or_default();
                 json!({"text":tools::tail(&text,limit),"cwd_at_launch":root,"truncated":text.len()>limit,
                     "note":"Terminal output may include programs started by the developer. Shell cwd may have changed."})
-            }
-            "anode_job_status" | "anode_job_cancel" => {
-                let root = match require_root() {
-                    Ok(r) => r,
-                    Err(e) => return e,
-                };
-                if let Some(job) = self.agents.current().and_then(|c| {
-                    c.terminal_jobs
-                        .get(args["job_id"].as_str().unwrap_or_default())
-                }) {
-                    if name == "anode_job_cancel" {
-                        job.cancel();
-                    }
-                    return json!({"status":"ok","project_id":root,"context_revision":context["context_revision"],
-                        "data":job.status(limit),"cancellation_requested":name=="anode_job_cancel"});
-                }
-                if name == "anode_job_cancel" {
-                    return tools::error(
-                        "cancellation_unsupported",
-                        "Only agent terminal jobs support cancellation; Anode builds must finish",
-                    );
-                }
-                match self
-                    .agents
-                    .job
-                    .as_ref()
-                    .filter(|job| job.project == *root && args["job_id"].as_str() == Some(&job.id))
-                {
-                    Some(job) => {
-                        json!({"job_id":job.id,"state":match &job.result {None=>"running",Some(Ok(()))=>"completed",Some(Err(_))=>"failed"},
-                        "error":job.result.as_ref().and_then(|r|r.as_ref().err()),
-                        "output_cursor":job.cursor,"inputs":"saved files"})
-                    }
-                    None => return tools::error("unknown_job", "No such job in this project"),
-                }
             }
             _ => {
                 return tools::error(

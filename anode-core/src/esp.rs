@@ -89,7 +89,7 @@ pub fn syntax() -> Syntax {
 // ---------------------------------------------------------------------------
 
 /// The PSRAM a chip reports, which decides the MicroPython build it wants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Psram {
     pub megabytes: u32,
     /// Octal PSRAM needs its own firmware build; quad runs the plain one.
@@ -97,7 +97,7 @@ pub struct Psram {
 }
 
 /// What `esptool` found on the other end of the port.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ChipReport {
     pub chip: Option<Chip>,
     /// The chip name exactly as esptool printed it, kept for the cases where
@@ -326,7 +326,7 @@ pub const SLOW_BAUD: u32 = 115_200;
 
 /// Everything a firmware write needs, worked out from the board and the chip
 /// rather than asked for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct FlashPlan {
     pub chip: Chip,
     /// The offset a full image is written at, decided by the chip's
@@ -492,7 +492,9 @@ pub fn diagnose(tail: &str, expected: Option<Chip>) -> Diagnosis {
             ),
         };
     }
-    if text.contains("no such file or directory")
+    // A missing file on the board or in the project says the same thing, so the
+    // message has to be about a port before it means the board went away.
+    if (text.contains("no such file or directory") && text.contains("/dev/"))
         || text.contains("device not configured")
         || text.contains("could not open port")
     {

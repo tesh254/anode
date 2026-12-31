@@ -11,7 +11,7 @@ mod console;
 mod device;
 mod recovery;
 
-pub(crate) use device::{board_groups, flash_detail, flash_method_label, BoardItem};
+pub(crate) use device::{board_groups, flash_method_label, BoardItem};
 pub(crate) use recovery::open_recovery_dialog;
 
 use crate::panels::Tool;
@@ -848,6 +848,9 @@ impl Workspace {
                             "No board".to_string()
                         },
                     ))
+                    .when(self.hardware_host == "cli", |this| {
+                        this.child("Daemon host")
+                    })
                     .when_some(board, |this, board| {
                         this.child(
                             h_flex()
