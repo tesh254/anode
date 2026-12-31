@@ -32,6 +32,11 @@ so.
   the closed set of §9.1.
 - **An agent's `identify` does not suspend a REPL** held by the window. It
   returns `port_busy` naming the REPL. The window's own identify still does.
+- **CircuitPython files go through its drive.** The board cannot write while a
+  computer has the drive mounted, so `device.fs` and uploads use the drive
+  directly, and folders are kept. A drive is matched to its board by the `UID`
+  in `boot_out.txt`, which is the USB serial number and, on Espressif chips, the
+  MAC. After a flash, `settle.confirmed` needs the drive to appear.
 - **`device.fs` differs from §5.6 where a real board did.** `list` reports file
   sizes, because `mpremote fs ls` does print them; a directory is `null`. `read`
   copies the file instead of using `fs cat`, which turns every line ending into
@@ -42,8 +47,8 @@ so.
   real tool output and have not been recorded.
 - **Layer 3 (§10.2)** is `tests/desktop_hardware.rs` and `tests/hardware.rs`,
   which read `ANODE_TEST_PORT`. The first passed on an ESP32-S3 behind a CH343
-  bridge. A chip on its own USB, a bootloader volume and every other board
-  family are untested.
+  bridge. CircuitPython was checked by hand on an ESP32-S3 over its own USB. A
+  bootloader volume and every other board family are untested.
 - **The Windows named pipe** has only been compiled.
 
 Everything Anode can do to a microcontroller today is reachable only by a

@@ -163,8 +163,8 @@ history.
   should be in that mode; multiple mounted volumes are rejected.
 - One board has been checked end to end: an ESP32-S3 running MicroPython behind
   a CH343 bridge. `tests/desktop_hardware.rs` clicks identify, Run, Stop,
-  Upload, REPL and flash on it. Other chips, other runtimes, native-USB
-  re-enumeration and unplugging mid-operation still need hardware validation.
+  Upload, REPL and flash on it. CircuitPython was checked by hand on a second
+  one, over its own USB port. Other chips, Arduino, native builds and unplugging mid-operation still need hardware validation.
 - macOS is the validated development platform; other platforms need build and
   packaging validation.
 

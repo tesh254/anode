@@ -410,6 +410,37 @@ pub fn micropython_variant(board: &BoardDef, report: Option<&ChipReport>) -> Opt
     }
 }
 
+/// The CircuitPython build this board wants, given what the chip reported.
+///
+/// CircuitPython publishes a build per product, not per chip. For an ESP32-S3
+/// known only by its silicon, or sold in several memory sizes, the right one is
+/// Espressif's own DevKitC-1 build for that memory: the PSRAM must match, and
+/// the flash must be at least as large as the build expects. Without a chip
+/// report there is nothing to choose by.
+pub fn circuitpython_build(board: &BoardDef, report: Option<&ChipReport>) -> Option<&'static str> {
+    if board.cpy_board.is_some() {
+        return board.cpy_board;
+    }
+    if !matches!(board.id, "esp32-s3-generic" | "esp32-s3-devkitc-1") {
+        return None;
+    }
+    let report = report?;
+    let flash: u32 = report
+        .flash_size
+        .as_deref()?
+        .strip_suffix("MB")?
+        .parse()
+        .ok()?;
+    match report.psram.map(|psram| (psram.megabytes, psram.octal)) {
+        Some((8, true)) if flash >= 32 => Some("espressif_esp32s3_devkitc_1_n32r8"),
+        Some((8, true)) if flash >= 8 => Some("espressif_esp32s3_devkitc_1_n8r8"),
+        Some((2, false)) if flash >= 8 => Some("espressif_esp32s3_devkitc_1_n8r2"),
+        None if flash >= 16 => Some("espressif_esp32s3_devkitc_1_n16"),
+        None if flash >= 8 => Some("espressif_esp32s3_devkitc_1_n8"),
+        _ => None,
+    }
+}
+
 /// The download page that lists a variant's builds. A PSRAM build lives on its
 /// family's page, under its own file name, not on a page of its own.
 pub fn micropython_download_page(variant: &str) -> &str {
@@ -729,6 +760,41 @@ Hard resetting via RTS pin...
         assert_eq!(bridged.baud, BRIDGE_BAUD);
         assert_eq!(bridged.slowed().baud, SLOW_BAUD);
         assert_eq!(bridged.slowed().offset, "0x1000");
+    }
+
+    #[test]
+    fn an_esp32_s3_gets_the_circuitpython_build_for_its_memory() {
+        let board = |id| crate::boards::board_by_id(id).unwrap();
+        let report = |flash: &str, psram: Option<(u32, bool)>| ChipReport {
+            flash_size: Some(flash.into()),
+            psram: psram.map(|(megabytes, octal)| Psram { megabytes, octal }),
+            ..Default::default()
+        };
+        let generic = board("esp32-s3-generic");
+        let n16r8 = report("16MB", Some((8, true)));
+        assert_eq!(
+            circuitpython_build(generic, Some(&n16r8)),
+            Some("espressif_esp32s3_devkitc_1_n8r8"),
+            "PSRAM must match; spare flash is fine"
+        );
+        assert_eq!(
+            circuitpython_build(generic, Some(&report("16MB", None))),
+            Some("espressif_esp32s3_devkitc_1_n16")
+        );
+        assert_eq!(
+            circuitpython_build(generic, Some(&report("4MB", None))),
+            None
+        );
+        assert_eq!(circuitpython_build(generic, None), None);
+        assert_eq!(
+            circuitpython_build(board("xiao-esp32s3"), Some(&n16r8)),
+            Some("seeed_xiao_esp32s3"),
+            "a named board keeps its maker's build"
+        );
+        assert_eq!(
+            circuitpython_build(board("esp32-c3-generic"), Some(&n16r8)),
+            None
+        );
     }
 
     /// Both lines are from esptool 5.2.0 against an ESP32-S3 behind a CH343

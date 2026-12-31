@@ -29,6 +29,21 @@ pub struct CircuitPythonDrive {
     pub mount_path: Option<String>,
     pub board_name: Option<String>,
     pub version: Option<String>,
+    /// The chip's own number, as `boot_out.txt` states it. It is also the USB
+    /// serial number, and on Espressif parts the MAC address, so it says which
+    /// board a drive belongs to.
+    pub uid: Option<String>,
+}
+
+impl CircuitPythonDrive {
+    /// Whether `identity`, a USB serial number or a MAC address, is this
+    /// drive's board.
+    pub fn is_board(&self, identity: &str) -> bool {
+        let plain = |text: &str| text.replace([':', '-'], "").to_ascii_uppercase();
+        self.uid
+            .as_deref()
+            .is_some_and(|uid| !uid.is_empty() && plain(uid) == plain(identity))
+    }
 }
 
 /// One runtime choice for a port.
@@ -367,6 +382,7 @@ mod tests {
                 mount_path: Some("/Volumes/CIRCUITPY".into()),
                 board_name: Some("Adafruit Feather ESP32-S3".into()),
                 version: Some("9.0.0".into()),
+                uid: None,
             }),
         );
         let best = select_best_profile(&profiles).unwrap();

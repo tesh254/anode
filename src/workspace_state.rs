@@ -165,6 +165,8 @@ pub struct Workspace {
     pub active_profile: Option<ExecutionProfile>,
     pub profile_manually_set: bool,
     pub circuit_python_drive: Option<CircuitPythonDrive>,
+    /// Each board's own drive, by device key, as the hardware host matched it.
+    pub(crate) device_drives: std::collections::HashMap<String, CircuitPythonDrive>,
     pub connection_dropped: bool,
     pub(crate) device_recovery: Option<crate::recovery::RecoveryIssue>,
     /// What the chip on each physical board said about itself, keyed the same
@@ -324,6 +326,7 @@ impl Workspace {
             active_profile: None,
             profile_manually_set: false,
             circuit_python_drive: None,
+            device_drives: Default::default(),
             connection_dropped: false,
             device_recovery: None,
             chip_probes: std::collections::HashMap::new(),
@@ -629,7 +632,12 @@ impl Workspace {
 
     fn detect_profiles_for(&self, port: &PortIdentity) -> Vec<ExecutionProfile> {
         let board = self.board_for_port(port);
-        profiles::detect_profiles(port, &board, self.circuit_python_drive.as_ref())
+        let drive = if crate::hardware_client::enabled() {
+            self.device_drives.get(&crate::hardware::device_key(port))
+        } else {
+            self.circuit_python_drive.as_ref()
+        };
+        profiles::detect_profiles(port, &board, drive)
     }
 
     pub(crate) fn rebuild_profiles_for(&mut self, port: &PortIdentity) {
@@ -1918,7 +1926,14 @@ impl Workspace {
     pub fn drain_repl_events(&mut self) {
         while let Some(receiver) = &self.repl_events {
             match receiver.try_recv() {
-                Ok(ReplEvent::Data(text)) => self.repl_output.push_str(&text),
+                Ok(ReplEvent::Data(text)) => {
+                    self.repl_output.push_str(&text);
+                    // From the first escape on, since one can arrive in pieces.
+                    if let Some(start) = self.repl_output.find('\u{1b}') {
+                        let clean = device::strip_ansi(&self.repl_output[start..]);
+                        self.repl_output.replace_range(start.., &clean);
+                    }
+                }
                 Ok(ReplEvent::Disconnected) => {
                     self.repl_connection = None;
                     self.repl_events = None;

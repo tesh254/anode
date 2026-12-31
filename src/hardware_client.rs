@@ -121,6 +121,7 @@ impl Workspace {
     pub(crate) fn apply_host(&mut self, v: Value, host: String, cx: &mut gpui_kit::Context<Self>) {
         let mut ports = vec![];
         let mut drive = Default::default();
+        let mut drives = std::collections::HashMap::new();
         let mut generations = std::collections::HashMap::new();
         let mut probes = std::collections::HashMap::new();
         for d in v["devices"].as_array().into_iter().flatten() {
@@ -136,8 +137,11 @@ impl Workspace {
                 serial_number: field("serial_number"),
             });
             if d["runtime"]["circuitpython_drive"]["present"] == true {
-                drive = serde_json::from_value(d["runtime"]["circuitpython_drive"].clone())
-                    .unwrap_or_default()
+                drive = serde_json::from_value::<crate::profiles::CircuitPythonDrive>(
+                    d["runtime"]["circuitpython_drive"].clone(),
+                )
+                .unwrap_or_default();
+                drives.insert(key.clone(), drive.clone());
             }
             if let Some(probe) = match d["chip"]["state"].as_str() {
                 Some("found") => serde_json::from_value(d["chip"].clone())
@@ -155,9 +159,11 @@ impl Workspace {
         }
         let changed = self.hardware_host != host
             || self.chip_probes != probes
+            || self.device_drives != drives
             || self.hardware_generations != generations;
         self.hardware_host = host;
         self.chip_probes = probes;
+        self.device_drives = drives;
         self.hardware_generations = generations;
         self.settings.device = anode_core::settings::DeviceSettings::load();
         if self.apply_port_snapshot(ports, drive, cx) || changed {

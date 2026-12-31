@@ -77,6 +77,50 @@ fn file_failure(message: &str, path: &str) -> Option<Value> {
         None
     }
 }
+fn file_content(p: &Value) -> Result<&str, Value> {
+    p["content"]
+        .as_str()
+        .filter(|s| s.len() <= 262144)
+        .ok_or_else(|| {
+            err(
+                "invalid_argument",
+                "Expected up to 256 KiB of UTF-8 content",
+            )
+        })
+}
+fn entries(files: &[device::DeviceFileEntry]) -> Value {
+    json!({"entries":files.iter().map(|e|json!({"path":e.path,"name":e.name,"is_directory":e.is_directory,"size":e.size})).collect::<Vec<_>>()})
+}
+enum DriveError {
+    Request(Value),
+    Io(String),
+}
+/// The same four actions as over serial, on a mounted CIRCUITPY drive.
+fn drive_fs(
+    drive: &crate::profiles::CircuitPythonDrive,
+    path: &str,
+    p: &Value,
+) -> Result<Value, DriveError> {
+    use DriveError::*;
+    match p["action"].as_str() {
+        Some("list") => Ok(entries(&device::drive_fs_ls(drive, path).map_err(Io)?)),
+        Some("read") => Ok(json!({"content":device::drive_fs_cat(drive, path).map_err(Io)?})),
+        Some("write") => {
+            let content = file_content(p).map_err(Request)?;
+            device::circuitpython_deploy(drive, path, content).map_err(Io)?;
+            Ok(json!({"bytes":content.len()}))
+        }
+        _ => {
+            device::drive_fs_rm(drive, path).map_err(Io)?;
+            Ok(json!({"removed":path}))
+        }
+    }
+}
+fn no_circuitpy() -> Value {
+    let mut e = err("no_such_device", "No single CIRCUITPY drive is mounted");
+    e["next"] = json!(device::CIRCUITPY_NEEDS_USB);
+    e
+}
 /// Whether the evidence names the silicon well enough to choose an offset.
 /// This is the `chip_detected` rung of the ladder and everything above it.
 /// A chip that answered with a name the catalog lacks contradicts any
@@ -143,10 +187,20 @@ fn plan(d: &Device, p: &Value) -> Result<(FlashRequest, Value), Value> {
             });
         }
         FirmwareSource::CircuitPython => {
-            let slug = b
-                .cpy_board
-                .ok_or_else(|| err("firmware_unavailable", "No catalog CircuitPython build"))?;
+            let slug = esp::circuitpython_build(b, d.report.as_ref()).ok_or_else(|| {
+                let mut e = err(
+                    "firmware_unavailable",
+                    format!("Anode knows no CircuitPython build for {}", b.name),
+                );
+                e["next"] = json!("Pin the exact board model if it is another one, or flash an image downloaded from circuitpython.org");
+                e
+            })?;
             image["label"] = json!(slug);
+            image["resolved_from"] = json!(if b.cpy_board.is_some() {
+                "catalog"
+            } else {
+                "chip report"
+            });
             image["download_page"] = json!(format!("https://circuitpython.org/board/{slug}/"));
         }
     }
@@ -564,23 +618,24 @@ impl HardwareService {
                 "device_fs" => {
                     let path = remote(p)?;
                     let fail = |e: String| file_failure(&e, &path).unwrap_or_else(|| fail(e));
+                    let drive = self.drive(d.as_ref().unwrap());
+                    if let Some(mount) = &drive.mount_path {
+                        // CircuitPython lets the computer write or the board
+                        // write, never both. With the drive mounted it is us.
+                        let _volume =
+                            self.lease(LeaseKey::Volume(mount.clone()), c, "device_fs", Some(j))?;
+                        return drive_fs(&drive, &path, p).map_err(|e| match e {
+                            DriveError::Request(e) => e,
+                            DriveError::Io(e) => fail(e),
+                        });
+                    }
                     match string(p, "action")? {
-                        "list" => Ok(
-                            json!({"entries":device::device_fs_ls(port,&path).map_err(fail)?.iter().map(|e|json!({"path":e.path,"name":e.name,"is_directory":e.is_directory,"size":e.size})).collect::<Vec<_>>() }),
-                        ),
+                        "list" => Ok(entries(&device::device_fs_ls(port, &path).map_err(fail)?)),
                         "read" => {
                             Ok(json!({"content":device::device_fs_cat(port,&path).map_err(fail)?}))
                         }
                         "write" => {
-                            let content = p["content"]
-                                .as_str()
-                                .filter(|s| s.len() <= 262144)
-                                .ok_or_else(|| {
-                                    err(
-                                        "invalid_argument",
-                                        "Expected up to 256 KiB of UTF-8 content",
-                                    )
-                                })?;
+                            let content = file_content(p)?;
                             let mut tmp = tempfile::NamedTempFile::new().map_err(internal)?;
                             tmp.write_all(content.as_bytes()).map_err(internal)?;
                             let mut put = device::device_fs_put(port, tmp.path(), &path);
@@ -871,21 +926,18 @@ impl HardwareService {
             }
             .map_err(fail)?,
             _ => {
-                let drive = self.drive();
-                let _volume =
-                    if r == Runtime::CircuitPython {
-                        Some(self.lease(
-                            LeaseKey::Volume(drive.mount_path.clone().ok_or_else(|| {
-                                err("no_such_device", "No unique CIRCUITPY volume")
-                            })?),
-                            c,
-                            "upload",
-                            Some(j),
-                        )?)
-                    } else {
-                        None
-                    };
-                let files: Vec<_> = project::load_project(&dir)
+                let drive = d.map(|d| self.drive(d)).unwrap_or_default();
+                let _volume = if r == Runtime::CircuitPython {
+                    Some(self.lease(
+                        LeaseKey::Volume(drive.mount_path.clone().ok_or_else(no_circuitpy)?),
+                        c,
+                        "upload",
+                        Some(j),
+                    )?)
+                } else {
+                    None
+                };
+                let mut files: Vec<_> = project::load_project(&dir)
                     .map_err(internal)?
                     .into_iter()
                     .filter(|f| {
@@ -902,6 +954,11 @@ impl HardwareService {
                         "Add a main.py, or choose the project's own runtime",
                     ));
                 }
+                if r == Runtime::CircuitPython {
+                    // The board restarts on every write. With its entry file
+                    // last, it never runs new code against old modules.
+                    files.sort_by_key(|f| matches!(f.relative.as_str(), "code.py" | "main.py"));
+                }
                 let mut made = std::collections::BTreeSet::new();
                 for f in &files {
                     j.check()?;
@@ -909,7 +966,12 @@ impl HardwareService {
                         return Err(err("path_escape", "Source outside the project"));
                     }
                     if r == Runtime::CircuitPython {
-                        device::circuitpython_deploy(&drive, &f.name, &f.content).map_err(fail)?;
+                        device::circuitpython_deploy(&drive, &f.relative, &f.content)
+                            .map_err(fail)?;
+                        emit(DeviceEvent::Progress(format!(
+                            "[OK] Uploaded {}",
+                            f.relative
+                        )));
                     } else {
                         // `fs cp` does not create the directory it copies into.
                         for (i, _) in f.relative.match_indices('/') {

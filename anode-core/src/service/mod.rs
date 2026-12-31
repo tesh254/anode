@@ -276,28 +276,36 @@ impl HardwareService {
         }
         c.as_ref().unwrap().1.clone()
     }
-    fn drive(&self) -> profiles::CircuitPythonDrive {
-        if self
+    fn drive(&self, d: &Device) -> profiles::CircuitPythonDrive {
+        if std::env::var_os("ANODE_FAKE_PORTS").is_some() {
+            return Default::default();
+        }
+        let boards = self
             .registry
             .lock()
             .unwrap()
             .devices
             .values()
             .filter(|d| profiles::is_likely_hardware_port(&d.port))
-            .count()
-            == 1
-            && std::env::var_os("ANODE_FAKE_PORTS").is_none()
-        {
-            device::detect_circuitpython()
-        } else {
-            Default::default()
-        }
+            .count();
+        let identities: Vec<&str> = [
+            d.port.serial_number.as_deref(),
+            d.report.as_ref().and_then(|r| r.mac.as_deref()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        device::drive_for_board(
+            &device::circuitpython_drives(),
+            &identities,
+            boards == 1 && profiles::is_likely_hardware_port(&d.port),
+        )
     }
     fn snapshot(&self, d: &Device) -> Value {
         d.snapshot(
             &DeviceSettings::load(),
             &self.leases,
-            &self.drive(),
+            &self.drive(d),
             &self.tools(),
         )
     }

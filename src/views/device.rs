@@ -760,6 +760,12 @@ impl Workspace {
         let micropython_build = self
             .flash_request(FirmwareSource::MicroPython)
             .map(|request| request.image_label());
+        let circuitpython_build = crate::esp::circuitpython_build(
+            board,
+            self.selected_port_identity()
+                .as_ref()
+                .and_then(|port| self.chip_report_for(port)),
+        );
         let plan_detail = self
             .flash_request(FirmwareSource::MicroPython)
             .and_then(|request| request.plan())
@@ -848,11 +854,11 @@ impl Workspace {
                                             .small()
                                             .w_full()
                                             .justify_start()
-                                            .disabled(!ready || board.cpy_board.is_none())
-                                            .tooltip(match board.cpy_board {
+                                            .disabled(!ready || circuitpython_build.is_none())
+                                            .tooltip(match circuitpython_build {
                                                 Some(slug) => format!("Latest build of {slug}"),
                                                 None => {
-                                                    "Anode does not know this board's CircuitPython id"
+                                                    "Anode knows no CircuitPython build for this board. Identify it, or choose its exact model."
                                                         .to_string()
                                                 }
                                             })

@@ -536,6 +536,14 @@ impl Render for FlashPanel {
                 FlashMethod::Esptool | FlashMethod::Bossac | FlashMethod::DfuUtil
             )
         });
+        let has_circuitpython = board.is_some_and(|board| {
+            let owner = self.owner.upgrade();
+            let report = owner.as_ref().and_then(|owner| {
+                let port = self.port.as_ref()?;
+                owner.read(cx).chip_report_for(port)
+            });
+            crate::esp::circuitpython_build(board, report).is_some()
+        });
         let can_flash = board.is_some_and(|board| board.flash != FlashMethod::Unsupported)
             && !busy
             && !busy_elsewhere
@@ -690,9 +698,7 @@ impl Render for FlashPanel {
                                     .small()
                                     .w_full()
                                     .justify_start()
-                                    .disabled(
-                                        !can_flash || board.is_none_or(|b| b.cpy_board.is_none()),
-                                    )
+                                    .disabled(!can_flash || !has_circuitpython)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.confirm_firmware(
                                             FirmwareSource::CircuitPython,

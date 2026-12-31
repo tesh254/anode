@@ -26,12 +26,16 @@ macro_rules! progress {
     };
 }
 
-/// Strip ANSI escape sequences so they don't pollute the log.
+/// Remove terminal control sequences: colours and cursor moves, and the window
+/// titles CircuitPython sends around every run. One still arriving is left
+/// alone, so a caller reading a stream can try again with more of it.
 pub fn strip_ansi(text: &str) -> String {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"\x1b\[\d+(;\d+)*[a-zA-Z]").unwrap())
-        .replace_all(text, "")
-        .to_string()
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)").unwrap()
+    })
+    .replace_all(text, "")
+    .to_string()
 }
 
 /// What a streamed command left behind: how it exited, and the tail of its
@@ -202,33 +206,66 @@ fn volume_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// Detect a connected CircuitPython board by its hallmark: a mounted USB
-/// drive named CIRCUITPY containing boot_out.txt (board name + CP version).
-pub fn detect_circuitpython() -> CircuitPythonDrive {
-    let drives: std::collections::BTreeSet<_> = volume_roots()
+/// Every mounted CircuitPython drive, known by its `boot_out.txt`. A second
+/// board's drive is mounted under a changed name, such as `CIRCUITPY 1`.
+pub fn circuitpython_drives() -> Vec<CircuitPythonDrive> {
+    let mut mounts: Vec<PathBuf> = volume_roots()
         .into_iter()
-        .map(|p| p.join("CIRCUITPY"))
-        .filter(|p| p.join("boot_out.txt").is_file())
+        .filter_map(|root| std::fs::read_dir(root).ok())
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("CIRCUITPY"))
+        .map(|entry| entry.path())
+        .filter(|mount| mount.join("boot_out.txt").is_file())
         .collect();
-    if drives.len() != 1 {
-        return Default::default();
+    mounts.sort();
+    mounts.dedup();
+    mounts
+        .into_iter()
+        .map(|mount| {
+            let text = std::fs::read_to_string(mount.join("boot_out.txt")).unwrap_or_default();
+            let (board_name, version) = parse_boot_out(&text);
+            CircuitPythonDrive {
+                present: true,
+                mount_path: Some(mount.to_string_lossy().to_string()),
+                board_name,
+                version,
+                uid: text
+                    .lines()
+                    .find_map(|line| line.strip_prefix("UID:"))
+                    .map(|uid| uid.trim().to_string()),
+            }
+        })
+        .collect()
+}
+
+/// The mounted CircuitPython drive, when there is exactly one.
+pub fn detect_circuitpython() -> CircuitPythonDrive {
+    match circuitpython_drives().as_slice() {
+        [drive] => drive.clone(),
+        _ => Default::default(),
     }
-    for mount in drives {
-        let boot_out = mount.join("boot_out.txt");
-        if !boot_out.exists() {
-            continue;
-        }
-        let (board_name, version) = std::fs::read_to_string(&boot_out)
-            .map(|text| parse_boot_out(&text))
-            .unwrap_or((None, None));
-        return CircuitPythonDrive {
-            present: true,
-            mount_path: Some(mount.to_string_lossy().to_string()),
-            board_name,
-            version,
-        };
-    }
-    CircuitPythonDrive::default()
+}
+
+/// The drive that belongs to a board known by `identities`.
+///
+/// With one board and one drive they can only belong together, whatever the
+/// numbers say. With more, only a matching number decides: copying a program
+/// to the wrong board is worse than asking.
+pub fn drive_for_board(
+    drives: &[CircuitPythonDrive],
+    identities: &[&str],
+    only_board: bool,
+) -> CircuitPythonDrive {
+    drives
+        .iter()
+        .find(|drive| identities.iter().any(|identity| drive.is_board(identity)))
+        .or(match drives {
+            [drive] if only_board => Some(drive),
+            _ => None,
+        })
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Parse `boot_out.txt` into (board name, version).
@@ -257,27 +294,37 @@ pub fn parse_boot_out(text: &str) -> (Option<String>, Option<String>) {
     (board_name, version)
 }
 
-/// Copy a file onto the mounted CIRCUITPY drive. Writing triggers the board's
-/// auto-reload, which re-runs code.py — no serial protocol, no port handoff.
+/// Where `path` is on a mounted drive. Only plain names are followed, so it
+/// can never lead out of the drive.
+fn drive_path(drive: &CircuitPythonDrive, path: &str) -> Result<PathBuf, String> {
+    const GONE: &str = "CIRCUITPY drive not mounted (reconnect the board)";
+    let mount = Path::new(drive.mount_path.as_deref().ok_or(GONE)?);
+    // Guard against a drive ejected between detection and this call.
+    if !mount.join("boot_out.txt").exists() {
+        return Err(GONE.into());
+    }
+    let mut full = mount.to_path_buf();
+    for part in Path::new(path.trim_start_matches([':', '/'])).components() {
+        match part {
+            std::path::Component::Normal(name) => full.push(name),
+            _ => return Err("invalid file name".into()),
+        }
+    }
+    Ok(full)
+}
+
+/// Copy a file onto the mounted CIRCUITPY drive, keeping its folder. Writing
+/// triggers the board's auto-reload, which re-runs code.py — no serial
+/// protocol, no port handoff.
 pub fn circuitpython_deploy(
     drive: &CircuitPythonDrive,
-    file_name: &str,
+    path: &str,
     code: &str,
 ) -> Result<String, String> {
-    let Some(mount) = &drive.mount_path else {
-        return Err("CIRCUITPY drive not mounted (reconnect the board)".into());
-    };
-    // Guard against a drive ejected between detection and this call.
-    let mount = Path::new(mount);
-    if !mount.join("boot_out.txt").exists() {
-        return Err("CIRCUITPY drive not mounted (reconnect the board)".into());
+    let dest = drive_path(drive, path)?;
+    if let Some(folder) = dest.parent() {
+        std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }
-    // Disallow path traversal — write only to the drive root.
-    let safe_name = Path::new(file_name)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| "invalid file name".to_string())?;
-    let dest = mount.join(safe_name);
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).truncate(true).write(true);
     #[cfg(unix)]
@@ -285,12 +332,54 @@ pub fn circuitpython_deploy(
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    std::io::Write::write_all(
-        &mut opts.open(&dest).map_err(|e| e.to_string())?,
-        code.as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut file = opts.open(&dest).map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut file, code.as_bytes()).map_err(|e| e.to_string())?;
+    // People unplug these boards without ejecting them.
+    file.sync_all().map_err(|e| e.to_string())?;
     Ok(dest.to_string_lossy().to_string())
+}
+
+/// List a folder on the drive. The computer's own bookkeeping is left out.
+pub fn drive_fs_ls(drive: &CircuitPythonDrive, path: &str) -> Result<Vec<DeviceFileEntry>, String> {
+    const HOST_FILES: [&str; 6] = [
+        ".DS_Store",
+        ".Spotlight-V100",
+        ".Trash-1000",
+        ".Trashes",
+        ".fseventsd",
+        ".metadata_never_index",
+    ];
+    let folder = path.trim_end_matches('/');
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(drive_path(drive, path)?).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if HOST_FILES.contains(&name.as_str()) || name.starts_with("._") {
+            continue;
+        }
+        let about = entry.metadata().map_err(|e| e.to_string())?;
+        entries.push(DeviceFileEntry {
+            path: format!("{folder}/{name}"),
+            name,
+            is_directory: about.is_dir(),
+            size: about.is_file().then_some(about.len()),
+        });
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(entries)
+}
+
+pub fn drive_fs_cat(drive: &CircuitPythonDrive, path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(drive_path(drive, path)?).map_err(|e| e.to_string())?;
+    String::from_utf8(bytes).map_err(|_| NOT_TEXT.to_string())
+}
+
+pub fn drive_fs_rm(drive: &CircuitPythonDrive, path: &str) -> Result<(), String> {
+    let target = drive_path(drive, path)?;
+    if target.is_dir() {
+        return Err("Is a directory".into());
+    }
+    std::fs::remove_file(target).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -489,6 +578,11 @@ impl FlashRequest {
                 crate::esp::micropython_variant(self.board, self.report.as_ref())
                     .unwrap_or_else(|| "MicroPython".into())
             }
+            FirmwareSource::CircuitPython => {
+                crate::esp::circuitpython_build(self.board, self.report.as_ref())
+                    .unwrap_or("CircuitPython")
+                    .into()
+            }
             other => other.label(),
         }
     }
@@ -557,7 +651,7 @@ pub fn flash_guarded(
             }
         }
         FirmwareSource::CircuitPython => {
-            let Some(slug) = board.cpy_board else {
+            let Some(slug) = crate::esp::circuitpython_build(board, request.report.as_ref()) else {
                 return FlashOutcome::failed(format!(
                     "Anode does not know the CircuitPython board id for {}.",
                     board.name
@@ -913,6 +1007,28 @@ fn write_with_teensy_loader(
 /// takes a couple of seconds; behind a bridge the port never went away.
 const REAPPEAR_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A first start formats the drive before mounting it.
+const CIRCUITPY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A board can hold CircuitPython and still show no drive: a USB-UART bridge
+/// carries serial and nothing else.
+pub const CIRCUITPY_NEEDS_USB: &str = "The drive only appears on the chip's own USB port. If the \
+     board has two USB connectors, use the one marked USB, not UART or COM.";
+
+fn wait_for_circuitpython(timeout: Duration) -> Option<CircuitPythonDrive> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let drive = detect_circuitpython();
+        if drive.present {
+            return Some(drive);
+        }
+        if crate::control::check().is_err() || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
 /// Wait for the board to come back and say whether the new firmware is
 /// actually running.
 ///
@@ -947,6 +1063,19 @@ pub fn settle_report(
     let mut firmware = None;
     let note = if !returned {
         format!("The board has not come back on {port_path} yet. Reconnect it or press RESET.")
+    } else if runtime == Runtime::CircuitPython {
+        match wait_for_circuitpython(CIRCUITPY_TIMEOUT) {
+            Some(drive) => {
+                let version = drive.version.as_deref().unwrap_or("");
+                let name = format!("CircuitPython {version}").trim_end().to_string();
+                let note = format!("[OK] {name} is running and its CIRCUITPY drive is mounted");
+                firmware = Some(name);
+                note
+            }
+            None => format!(
+                "{port_path} is back, but no CIRCUITPY drive appeared. {CIRCUITPY_NEEDS_USB}"
+            ),
+        }
     } else if runtime != Runtime::MicroPython {
         format!("[OK] {port_path} is back")
     } else if toolchain::locate(Tool::Mpremote) == toolchain::Location::Missing {
@@ -958,7 +1087,7 @@ pub fn settle_report(
     progress!(emit, "{note}");
     Settle {
         port_returned: returned,
-        confirmed: returned && (firmware.is_some() || runtime != Runtime::MicroPython),
+        confirmed: returned && (firmware.is_some() || !runtime.is_interpreted()),
         running_firmware: firmware,
         note,
     }
@@ -1113,6 +1242,8 @@ fn circuitpython_url(slug: &str, extension: &str) -> Result<String, String> {
     let links: Vec<&str> = page_links(&body)
         .into_iter()
         .filter(|link| link.starts_with("https://downloads.circuitpython.org/bin/"))
+        // The language menu joins a build's formats into one value.
+        .filter(|link| !link.contains(','))
         .collect();
     // Prefer the English build in the board's own image format.
     let pick = links
@@ -1583,6 +1714,82 @@ mod tests {
         assert!(!board_was_not_ready(
             "mpremote.transport.TransportError: could not enter raw repl\nValueError: boom"
         ));
+    }
+
+    #[test]
+    fn a_drive_goes_to_the_board_whose_number_it_carries() {
+        let text = include_str!("../tests/fixtures/circuitpython/v11.0.1/boot_out-esp32s3.txt");
+        let (name, version) = parse_boot_out(text);
+        assert_eq!(name.as_deref(), Some("espressif_esp32s3_devkitc_1_n8r8"));
+        assert_eq!(version.as_deref(), Some("11.0.1"));
+        let drive = |mount: &str, uid: &str| CircuitPythonDrive {
+            present: true,
+            mount_path: Some(mount.into()),
+            uid: Some(uid.into()),
+            ..Default::default()
+        };
+        let drives = [drive("/a", "A1B2C3D4E5F6"), drive("/b", "0011223344AA")];
+        let mount = |ids: &[&str], only| drive_for_board(&drives, ids, only).mount_path;
+        // By MAC through a UART bridge, or by USB serial on its own port.
+        assert_eq!(
+            mount(&["5B5E1", "a1:b2:c3:d4:e5:f6"], false).as_deref(),
+            Some("/a")
+        );
+        assert_eq!(mount(&["0011223344AA"], false).as_deref(), Some("/b"));
+        assert_eq!(mount(&["other"], true), None, "two drives, no match");
+        let one = &drives[..1];
+        assert!(drive_for_board(one, &["other"], true).present);
+        assert!(!drive_for_board(one, &["other"], false).present);
+    }
+
+    /// As CircuitPython 11.0.1 printed it.
+    #[test]
+    fn circuitpython_titles_are_removed_from_its_output() {
+        let raw = "\u{1b}]0;🐍Wi-Fi: off Done 11.0.1\u{1b}\\soft reboot\r\n\u{1b}[2K\u{1b}[0Gcode.py output:\r\n";
+        assert_eq!(strip_ansi(raw), "soft reboot\r\ncode.py output:\r\n");
+        assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m"), "red");
+        let partial = "ok\u{1b}]0;🐍Wi";
+        assert_eq!(strip_ansi(partial), partial);
+    }
+
+    #[test]
+    fn a_drive_keeps_folders_and_nothing_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("CIRCUITPY");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::write(mount.join("boot_out.txt"), "UID:1").unwrap();
+        std::fs::create_dir(mount.join(".fseventsd")).unwrap();
+        let drive = CircuitPythonDrive {
+            present: true,
+            mount_path: Some(mount.display().to_string()),
+            ..Default::default()
+        };
+        circuitpython_deploy(&drive, "lib/pkg/util.py", "V = 1\n").unwrap();
+        assert!(mount.join("lib/pkg/util.py").is_file());
+        assert_eq!(
+            drive_fs_cat(&drive, ":/lib/pkg/util.py").unwrap(),
+            "V = 1\n"
+        );
+        let names: Vec<_> = drive_fs_ls(&drive, ":/")
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.size))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (":/boot_out.txt".to_string(), Some(5)),
+                (":/lib".to_string(), None)
+            ]
+        );
+        assert!(circuitpython_deploy(&drive, "../outside.py", "").is_err());
+        assert!(drive_fs_rm(&drive, ":/../CIRCUITPY/boot_out.txt").is_err());
+        assert!(drive_fs_rm(&drive, ":/lib").is_err());
+        drive_fs_rm(&drive, ":/lib/pkg/util.py").unwrap();
+        assert!(!mount.join("lib/pkg/util.py").exists());
+        // An ejected drive leaves an ordinary folder behind. Never fill it.
+        std::fs::remove_file(mount.join("boot_out.txt")).unwrap();
+        assert!(circuitpython_deploy(&drive, "code.py", "").is_err());
     }
 
     #[test]
