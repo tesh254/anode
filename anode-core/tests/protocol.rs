@@ -568,6 +568,7 @@ fn a_flash_over_a_noisy_link_is_retried_once_at_a_slower_speed() {
         .filter(|l| l.contains("write-flash"))
         .collect();
     assert_eq!(writes.len(), 2, "{calls}");
+    assert!(writes[0].ends_with("/image.bin"), "keeps its name: {calls}");
     assert!(writes[0].contains("--baud 460800") && writes[1].contains("--baud 115200"));
     let jobs = h.call("jobs.list", &json!({}));
     let id = jobs["data"]["jobs"][0]["job_id"].clone();

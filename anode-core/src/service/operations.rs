@@ -126,6 +126,22 @@ fn no_circuitpy() -> Value {
     e["next"] = json!(device::CIRCUITPY_NEEDS_USB);
     e
 }
+/// A drive that is gone after a failed copy means the board was unplugged or
+/// reset partway, whatever the system called the error.
+fn copy_interrupted(mount: &std::path::Path) -> Option<Value> {
+    if mount.exists() {
+        return None;
+    }
+    let mut e = err(
+        "device_changed",
+        "The board was disconnected before its firmware was fully copied",
+    );
+    e["next"] = json!(
+        "Plug it back in and flash again. If it does not start, hold its bootloader button while connecting it"
+    );
+    e["details"] = json!({"reason":"copy_interrupted"});
+    Some(e)
+}
 /// Whether the evidence names the silicon well enough to choose an offset.
 /// This is the `chip_detected` rung of the ladder and everything above it.
 /// A chip that answered with a name the catalog lacks contradicts any
@@ -782,22 +798,18 @@ impl HardwareService {
         let snapshot;
         let mut bytes = None;
         if let FirmwareSource::LocalFile(path) = &req.source {
-            let mut f = std::fs::File::open(path).map_err(internal)?;
-            snapshot = tempfile::Builder::new()
-                .suffix(
-                    path.extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| format!(".{s}"))
-                        .as_deref()
-                        .unwrap_or(""),
-                )
-                .tempfile()
-                .map_err(internal)?;
-            std::io::copy(&mut f, &mut snapshot.as_file()).map_err(internal)?;
-            req.source = FirmwareSource::LocalFile(snapshot.path().into());
+            // A copy, so the file cannot change under the write, that keeps its
+            // name for the log and for the bootloader drive.
+            let name = path
+                .file_name()
+                .ok_or_else(|| err("invalid_argument", "Expected a firmware file"))?;
+            snapshot = tempfile::tempdir().map_err(internal)?;
+            let copy = snapshot.path().join(name);
+            std::fs::copy(path, &copy).map_err(internal)?;
             let mut hash = Sha256::new();
-            std::io::copy(&mut snapshot.reopen().map_err(internal)?, &mut hash)
-                .map_err(internal)?;
+            let mut file = std::fs::File::open(&copy).map_err(internal)?;
+            std::io::copy(&mut file, &mut hash).map_err(internal)?;
+            req.source = FirmwareSource::LocalFile(copy);
             if current["image"]["sha256"] != format!("sha256:{:x}", hash.finalize()) {
                 return Err(err("confirmation_invalid", "Firmware image changed"));
             }
@@ -910,6 +922,12 @@ impl HardwareService {
             return Err(e);
         }
         if !out.success {
+            if let Some(e) = vol
+                .as_ref()
+                .and_then(|(_, _, mount)| copy_interrupted(mount))
+            {
+                return Err(e);
+            }
             return Err(failure(out.message(), Some(d), runtime));
         }
         let elapsed = start.elapsed().as_millis() as u64;
@@ -1091,5 +1109,22 @@ impl HardwareService {
             });
         }
         Ok(json!({"runtime":r,"project":dir,"unsaved_buffers":unsaved}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_is_interrupted_only_when_its_drive_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mount = dir.path().join("RPI-RP2");
+        std::fs::create_dir(&mount).unwrap();
+        assert!(copy_interrupted(&mount).is_none(), "a full drive, perhaps");
+        std::fs::remove_dir(&mount).unwrap();
+        let e = copy_interrupted(&mount).unwrap();
+        assert_eq!(e["code"], "device_changed");
+        assert!(e["message"].as_str().unwrap().contains("disconnected"));
     }
 }

@@ -167,7 +167,8 @@ history.
   one, over its own USB port, and C and C++ projects through PlatformIO on a
   third. `arduino-cli` sketches were checked on a fourth,
   and a Raspberry Pi Pico with MicroPython, CircuitPython and its UF2 drive.
-  Other chips, `idf.py` and unplugging mid-operation still need hardware validation.
+  Unplugging the Pico partway through a copy was checked too. Other chips,
+  `idf.py` and unplugging a board during a serial write still need it.
 - macOS is the validated development platform; other platforms need build and
   packaging validation.
 
