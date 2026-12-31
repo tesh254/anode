@@ -2,11 +2,20 @@
 
 ## Where it can be sold or shared
 
-**Outside the Mac App Store, signed and notarized by Apple.** The store requires
-the App Sandbox, and TestFlight does too. Anode was tried in it on 2026-12-31: it
-could not find `esptool` or `mpremote`, so it could not flash or run anything.
-The terminal, coding agents and compilers depend on the same freedom. A store
-version would have to replace those tools with built-in ones.
+**Signed and notarized, outside the Mac App Store**, is the way to share all of
+Anode. TestFlight is possible for a team, with less working.
+
+TestFlight and the store both require the App Sandbox. Tried on 2026-12-31:
+
+| In the sandbox | Result |
+| --- | --- |
+| As it is | Finds neither `esptool` nor `mpremote`, so no flashing or running |
+| With read-write access to the whole disk as a temporary exception, and `HOME` set back to the real one at startup | Finds the tools. Running code, saving a board's code and flashing a Pico work |
+| ESP32 sketches with `arduino-cli`, same setup | Fail: macOS blocks a library the core's own `esptool` unpacks |
+
+Not tried there: the terminal, coding agents, PlatformIO, and flashing an ESP32.
+The exception is meant for a transition and Apple reviews it, so expect outside
+testers and the store to be refused. Internal testers need no review.
 
 ## Once
 
