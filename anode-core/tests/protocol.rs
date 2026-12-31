@@ -13,6 +13,7 @@ struct Host {
     _dir: tempfile::TempDir,
     root: PathBuf,
     socket: PathBuf,
+    boards: Vec<&'static str>,
 }
 impl Drop for Host {
     fn drop(&mut self) {
@@ -29,26 +30,36 @@ fn stubs() -> PathBuf {
 }
 impl Host {
     fn new() -> Self {
+        Self::with_boards(&["fixture"])
+    }
+    /// One simulated USB-UART board for each serial number.
+    fn with_boards(boards: &[&'static str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().to_owned();
-        fs::write(root.join("usb-board"), []).unwrap();
+        for board in boards {
+            fs::write(root.join(format!("usb-{board}")), []).unwrap();
+        }
         let socket = root.join("run/anode.sock");
         Self {
-            child: Self::spawn(&root, &socket),
+            child: Self::spawn(&root, &socket, boards),
             _dir: dir,
             root,
             socket,
+            boards: boards.to_vec(),
         }
     }
-    fn spawn(root: &Path, socket: &Path) -> Child {
+    fn spawn(root: &Path, socket: &Path, boards: &[&str]) -> Child {
         let _ = fs::remove_file(socket);
-        let ports = json!([{"path":root.join("usb-board"),"vendor_id":"1a86","product_id":"55d3","serial_number":"fixture"}]);
+        let ports: Vec<_> = boards
+            .iter()
+            .map(|board| json!({"path":root.join(format!("usb-{board}")),"vendor_id":"1a86","product_id":"55d3","serial_number":board}))
+            .collect();
         let mut child = Command::new(env!("CARGO_BIN_EXE_anode-cli"))
             .args(["serve", "--foreground"])
             .env("ANODE_RUNTIME_DIR", socket.parent().unwrap())
             .env("ANODE_CONFIG_DIR", root)
             .env("ANODE_ALLOW_FAKE_HARDWARE", "1")
-            .env("ANODE_FAKE_PORTS", ports.to_string())
+            .env("ANODE_FAKE_PORTS", json!(ports).to_string())
             .env("ANODE_TOOL_STUB_DIR", stubs())
             .env("CALLS", root.join("calls"))
             .env("ANODE_DISABLE_HARDWARE_PROBE", "1")
@@ -77,7 +88,7 @@ impl Host {
     fn restart(&mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
-        self.child = Self::spawn(&self.root, &self.socket);
+        self.child = Self::spawn(&self.root, &self.socket, &self.boards);
     }
     /// Run the CLI and return its exit code, stdout and stderr.
     fn cli(&self, args: &[&str]) -> (i32, String, String) {
@@ -562,4 +573,83 @@ fn a_flash_over_a_noisy_link_is_retried_once_at_a_slower_speed() {
     let id = jobs["data"]["jobs"][0]["job_id"].clone();
     let output = h.call("jobs.output", &json!({"job_id":id})).to_string();
     assert!(output.contains(r#""reason":"link_unstable""#), "{output}");
+}
+
+#[test]
+fn two_boards_are_never_confused() {
+    let h = Host::with_boards(&["alpha", "beta"]);
+    h.cli(&["policy", "supervised"]);
+    let (alpha, beta) = ("usb:1a86:alpha", "usb:1a86:beta");
+    let image = h.root.join("image.bin");
+    fs::write(&image, b"firmware").unwrap();
+    let image = image.to_str().unwrap();
+
+    // With no board named there is nothing to guess from.
+    for command in [
+        &["stop", "--yes"][..],
+        &["run", "-c", "1", "--yes"],
+        &["flash", "--image", image, "--yes"],
+        &["stop", "usb:1a86:", "--yes"],
+    ] {
+        let (status, _, stderr) = h.cli(command);
+        assert_eq!(status, 2, "{command:?}: {stderr}");
+        assert!(stderr.contains(alpha) && stderr.contains(beta), "{stderr}");
+    }
+    assert!(!h.calls().contains("connect") && !h.calls().contains("write-flash"));
+
+    // An approval for one board is worthless on the other.
+    for board in [alpha, beta] {
+        h.cli(&["pin", board, "esp32-s3-generic"]);
+        let grant = ["grant", board, "--operations", "flash,exec,stop"];
+        assert_eq!(h.cli(&grant).0, 0);
+    }
+    let devices = h.call("devices.list", &json!({}))["data"]["devices"].clone();
+    let target = |key: &str| {
+        let device = devices
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["device_key"] == key);
+        json!({"device_key":key,"generation":device.unwrap()["generation"],
+            "source":{"kind":"local_image","path":image},"wait_ms":10000})
+    };
+    let token = h.call("firmware.preview", &target(alpha))["data"]["confirmation"]["token"].clone();
+    let mut wrong = target(beta);
+    wrong["confirmation"] = token;
+    assert_eq!(
+        h.call("firmware.flash", &wrong)["error"]["code"],
+        "confirmation_invalid"
+    );
+    assert!(!h.calls().contains("write-flash"));
+
+    // Both work at once, and stopping one leaves the other running.
+    let run = |board: &str, code: &str| {
+        let mut p = target(board);
+        p["code"] = json!(code);
+        p["runtime"] = json!("micropython");
+        p["wait_ms"] = json!(if code == "1" { 10000 } else { 0 });
+        h.call("device.exec", &p)["data"].clone()
+    };
+    let long = run(alpha, "# forever")["job_id"].clone();
+    assert_eq!(run(beta, "1")["state"], "succeeded");
+    assert_eq!(h.cli(&["stop", beta, "--yes"]).0, 0);
+    let state = |id: &Value| h.call("jobs.get", &json!({"job_id":id}))["data"]["state"].clone();
+    assert_eq!(state(&long), "running");
+    let mut flash = target(beta);
+    flash["confirmation"] =
+        h.call("firmware.preview", &target(beta))["data"]["confirmation"]["token"].clone();
+    assert_eq!(
+        h.call("firmware.flash", &flash)["data"]["state"],
+        "succeeded"
+    );
+    assert_eq!(state(&long), "running");
+    assert_eq!(h.cli(&["stop", alpha, "--yes"]).0, 0);
+    assert_eq!(state(&long), "cancelled");
+    let calls = h.calls();
+    for line in calls.lines().filter(|l| l.contains("write-flash")) {
+        assert!(
+            line.contains("usb-beta") && !line.contains("usb-alpha"),
+            "{line}"
+        );
+    }
 }
