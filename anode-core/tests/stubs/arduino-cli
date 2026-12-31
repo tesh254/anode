@@ -1,0 +1,16 @@
+#!/bin/sh
+echo "arduino-cli $*" >>"$CALLS"
+for last; do :; done
+case "$*" in
+upload*UploadSpeed=115200*) echo 'Hash of data verified.' ;;
+upload*)
+  if grep -q noisy "$last"/*.ino; then
+    echo 'A fatal error occurred: Unable to verify flash chip connection (No more data to read from the serial port.'
+    echo 'Failed uploading: uploading error: exit status 2'
+    exit 1
+  fi
+  echo 'Hash of data verified.'
+  ;;
+compile*) echo 'Sketch uses 310525 bytes' ;;
+*) echo 'arduino-cli  Version: 1.6.1' ;;
+esac

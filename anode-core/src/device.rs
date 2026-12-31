@@ -1459,22 +1459,70 @@ pub fn arduino_compile(
     Ok(())
 }
 
+/// Compile a sketch and put it on the board.
+///
+/// `arduino-cli upload` on its own sends whatever was built last, which after an
+/// edit is not the code on screen.
 pub fn arduino_upload(
     port_path: &str,
     sketch_path: &Path,
     fqbn: &str,
     emit: &mut dyn FnMut(DeviceEvent),
 ) -> Result<(), String> {
+    arduino_compile(sketch_path, fqbn, emit)?;
+    progress!(emit, "Uploading to {port_path} for {fqbn}…");
+    let first = arduino_upload_built(port_path, sketch_path, fqbn, emit)?;
+    let slower = slower_fqbn(fqbn).filter(|_| {
+        !first.status.success()
+            && crate::esp::diagnose(&first.tail, None).kind == crate::esp::FailureKind::LinkUnstable
+    });
+    let outcome = match slower {
+        Some(slower) => {
+            progress!(
+                emit,
+                "The link dropped data. Retrying at {} baud…",
+                crate::esp::SLOW_BAUD
+            );
+            arduino_upload_built(port_path, sketch_path, &slower, emit)?
+        }
+        None => first,
+    };
+    outcome.into_result("Upload failed")?;
+    progress!(emit, "[OK] Upload finished");
+    Ok(())
+}
+
+fn arduino_upload_built(
+    port_path: &str,
+    sketch_path: &Path,
+    fqbn: &str,
+    emit: &mut dyn FnMut(DeviceEvent),
+) -> Result<CommandOutcome, String> {
     let Some(mut command) = toolchain::command_for(Tool::ArduinoCli) else {
         return Err(missing_tool(Tool::ArduinoCli));
     };
-    progress!(emit, "Uploading to {port_path} for {fqbn}…");
     command
         .args(["upload", "-p", port_path, "--fqbn", fqbn])
         .arg(sketch_path);
-    run_streaming(&mut command, emit)?.into_result("Upload failed")?;
-    progress!(emit, "[OK] Upload finished");
-    Ok(())
+    run_streaming(&mut command, emit)
+}
+
+/// The same board at the conservative upload speed. The ESP32 core starts at
+/// 921600 baud, which many USB-UART bridges cannot hold. Other cores have no
+/// such option, and a speed the user chose is left alone.
+fn slower_fqbn(fqbn: &str) -> Option<String> {
+    if !fqbn.starts_with("esp32:") || fqbn.contains("UploadSpeed=") {
+        return None;
+    }
+    let separator = if fqbn.split(':').count() > 3 {
+        ','
+    } else {
+        ':'
+    };
+    Some(format!(
+        "{fqbn}{separator}UploadSpeed={}",
+        crate::esp::SLOW_BAUD
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1750,6 +1798,20 @@ mod tests {
         assert_eq!(strip_ansi("\u{1b}[31mred\u{1b}[0m"), "red");
         let partial = "ok\u{1b}]0;🐍Wi";
         assert_eq!(strip_ansi(partial), partial);
+    }
+
+    #[test]
+    fn only_an_esp32_sketch_can_be_uploaded_slower() {
+        assert_eq!(
+            slower_fqbn("esp32:esp32:esp32s3").as_deref(),
+            Some("esp32:esp32:esp32s3:UploadSpeed=115200")
+        );
+        assert_eq!(
+            slower_fqbn("esp32:esp32:esp32s3:PSRAM=opi").as_deref(),
+            Some("esp32:esp32:esp32s3:PSRAM=opi,UploadSpeed=115200")
+        );
+        assert_eq!(slower_fqbn("esp32:esp32:esp32:UploadSpeed=460800"), None);
+        assert_eq!(slower_fqbn("arduino:avr:uno"), None);
     }
 
     #[test]

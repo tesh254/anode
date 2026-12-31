@@ -117,7 +117,12 @@ fn drive_fs(
     }
 }
 fn no_circuitpy() -> Value {
-    let mut e = err("no_such_device", "No single CIRCUITPY drive is mounted");
+    let message = if device::circuitpython_drives().is_empty() {
+        "This board has no CIRCUITPY drive mounted"
+    } else {
+        "The CIRCUITPY drive that is mounted belongs to another board"
+    };
+    let mut e = err("no_such_device", message);
     e["next"] = json!(device::CIRCUITPY_NEEDS_USB);
     e
 }

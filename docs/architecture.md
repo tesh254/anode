@@ -165,7 +165,8 @@ history.
   a CH343 bridge. `tests/desktop_hardware.rs` clicks identify, Run, Stop,
   Upload, REPL and flash on it. CircuitPython was checked by hand on a second
   one, over its own USB port, and C and C++ projects through PlatformIO on a
-  third. Other chips, `arduino-cli`, `idf.py` and unplugging mid-operation still need hardware validation.
+  third. `arduino-cli` sketches were checked on a fourth.
+  Other chips, `idf.py` and unplugging mid-operation still need hardware validation.
 - macOS is the validated development platform; other platforms need build and
   packaging validation.
 

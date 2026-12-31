@@ -653,3 +653,32 @@ fn two_boards_are_never_confused() {
         );
     }
 }
+
+#[test]
+fn a_sketch_is_rebuilt_before_upload_and_retried_on_a_noisy_link() {
+    let h = Host::new();
+    h.cli(&["policy", "supervised"]);
+    h.cli(&["pin", "esp32-s3-generic"]);
+    let sketch = h.root.join("Blink");
+    fs::create_dir(&sketch).unwrap();
+    let upload = |code: &str| {
+        fs::write(sketch.join("Blink.ino"), code).unwrap();
+        let _ = fs::remove_file(h.root.join("calls"));
+        let (status, _, stderr) =
+            h.cli(&["upload", "--project", sketch.to_str().unwrap(), "--yes"]);
+        assert_eq!(status, 0, "{stderr}");
+        let calls = h.calls();
+        calls
+            .lines()
+            .filter_map(|l| l.strip_prefix("arduino-cli "))
+            .filter(|l| !l.starts_with("--version"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let quiet = upload("void setup() {}");
+    assert_eq!(quiet.len(), 2, "{quiet:?}");
+    assert!(quiet[0].starts_with("compile") && quiet[1].starts_with("upload"));
+    let noisy = upload("// noisy");
+    assert_eq!(noisy.len(), 3, "{noisy:?}");
+    assert!(!noisy[1].contains("UploadSpeed") && noisy[2].contains("UploadSpeed=115200"));
+}

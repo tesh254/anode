@@ -491,10 +491,12 @@ impl Diagnosis {
 /// which lets a chip mismatch name both sides.
 pub fn diagnose(tail: &str, expected: Option<Chip>) -> Diagnosis {
     let text = tail.to_ascii_lowercase();
+    // A tool that runs esptool adds its own line after the one that matters.
     let last = tail
         .lines()
         .map(str::trim)
-        .rfind(|line| !line.is_empty())
+        .rfind(|line| line.starts_with("A fatal error occurred:"))
+        .or_else(|| tail.lines().map(str::trim).rfind(|line| !line.is_empty()))
         .unwrap_or("Flashing failed")
         .to_string();
 
@@ -559,6 +561,8 @@ pub fn diagnose(tail: &str, expected: Option<Chip>) -> Diagnosis {
         || text.contains("corrupt data")
         || text.contains("serial data stream stopped")
         || text.contains("possible serial noise or corruption")
+        || text.contains("no more data to read from the serial port")
+        || text.contains("unable to verify flash chip connection")
         || text.contains("md5 of file does not match")
     {
         return Diagnosis {
@@ -811,6 +815,8 @@ Hard resetting via RTS pin...
         for line in [
             "A fatal error occurred: Serial data stream stopped: Possible serial noise or corruption.",
             "A fatal error occurred: Invalid head of packet (0xFF): Possible serial noise or corruption.",
+            // Through arduino-cli at 921600 baud, on a CH340.
+            "A fatal error occurred: Unable to verify flash chip connection (No more data to read from the serial port.\nFailed uploading: uploading error: exit status 2",
         ] {
             assert_eq!(diagnose(line, None).kind, FailureKind::LinkUnstable, "{line}");
         }

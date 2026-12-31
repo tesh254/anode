@@ -43,7 +43,34 @@ fn build_error(text: &str) -> Option<&str> {
     });
     re.find(text).map(|line| line.as_str().trim())
 }
+/// `arduino-cli` keeps support for each chip family in a separate download, and
+/// says "Platform 'esp32:esp32' not found" without it.
+fn missing_core(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once("Platform '")?;
+    let (core, rest) = rest.split_once('\'')?;
+    rest.starts_with(" not found").then_some(core)
+}
 pub fn diagnose(text: &str, ctx: &RecoveryContext) -> FailureReport {
+    if let Some(core) = missing_core(text) {
+        return FailureReport {
+            kind: FailureKind::ToolMissing,
+            what: format!(
+                "arduino-cli has no support for this board yet: {core} is not installed."
+            ),
+            next: Some(format!(
+                "Install it from the Board panel, or run: arduino-cli core install {core}"
+            )),
+            steps: vec![],
+            firmware_help: ctx.firmware_help(),
+            documentation: ctx.documentation(),
+            evidence: text
+                .lines()
+                .filter(|line| line.contains(core))
+                .map(str::to_owned)
+                .collect(),
+            confident: true,
+        };
+    }
     let build = build_error(text);
     use esp::FailureKind as E;
     use FailureKind::*;
@@ -112,6 +139,21 @@ pub fn diagnose(text: &str, ctx: &RecoveryContext) -> FailureReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_missing_arduino_core_is_named() {
+        let ctx = RecoveryContext {
+            port: String::new(),
+            runtime: crate::boards::Runtime::Arduino,
+            board: None,
+        };
+        // From arduino-cli 1.6.1.
+        let text = "Error during build: Platform 'esp32:esp32' not found: platform not installed\nTry running `arduino-cli core install esp32:esp32`";
+        let report = diagnose(text, &ctx);
+        assert_eq!(report.kind, FailureKind::ToolMissing);
+        assert!(report.what.contains("esp32:esp32 is not installed"));
+        assert!(report.next.unwrap().contains("core install esp32:esp32"));
+    }
+
     #[test]
     fn a_build_failure_leads_with_the_compilers_first_error() {
         let ctx = RecoveryContext {
