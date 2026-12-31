@@ -1,0 +1,45 @@
+anode-core/src/service/discovery.rs
+  s_ca0e5e787aeed9::t_6cccfad43fe734 115
+anode-core/tests/protocol.rs
+  s_ca0e5e787aeed9::t_3da0ac505ed6d3 329-334,348-356
+  s_ca0e5e787aeed9::t_6cccfad43fe734 367-380
+  s_ca0e5e787aeed9::t_a4f1cd4090bb8f 357
+anode-core/src/diagnosis.rs
+  s_ca0e5e787aeed9::t_8c351382c7fb8c 34-45,47,54,69-73,78-80,89,111-134,136
+  s_ca0e5e787aeed9::t_aa3cc91dc31fde 135
+anode-core/src/service/operations.rs
+  s_ca0e5e787aeed9::t_6cccfad43fe734 421-428,578,580-584,1012-1020
+  s_ca0e5e787aeed9::t_ccba380f1ea524 891-905
+  s_ca0e5e787aeed9::t_2c1d8bef36f3f6 1021
+docs/architecture.md
+  s_ca0e5e787aeed9::t_ccba380f1ea524 167-168
+src/agent/workspace.rs
+  s_ca0e5e787aeed9::t_8c351382c7fb8c 321-323
+anode-core/src/boards.rs
+  s_ca0e5e787aeed9::t_8edd9d817696d4 218-239
+anode-core/src/project.rs
+  s_ca0e5e787aeed9::t_8edd9d817696d4 380-381,392-396,497-512,516-520,609,621-637,639-641,646
+  s_ca0e5e787aeed9::t_8c351382c7fb8c 4,360-364,638
+anode-core/src/service/mod.rs
+  s_ca0e5e787aeed9::t_6cccfad43fe734 394-398
+anode-core/src/esp.rs
+  s_ca0e5e787aeed9::t_ccba380f1ea524 541-547
+src/workspace_state.rs
+  s_ca0e5e787aeed9::t_8edd9d817696d4 1818
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7535e59b83618f5abf6fa39f8043430faf0d905e",
+  "prompts": {},
+  "sessions": {
+    "s_ca0e5e787aeed9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e899ea0f-02fc-440e-aeee-8c86915fbaad",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "ericwachira-nrny <eric.wachira@neurony.ro>"
+    }
+  }
+}
