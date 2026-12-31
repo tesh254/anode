@@ -1,0 +1,36 @@
+anode-core/src/esp.rs
+  s_ca0e5e787aeed9::t_043e0724ca8cf8 522-524,734-743,746
+  s_ca0e5e787aeed9::t_e5ad87ad70aeff 744-745
+  s_ca0e5e787aeed9::t_778d5ac1945e8f 747-748
+anode-core/src/device.rs
+  s_ca0e5e787aeed9::t_932819229fb18d 124-140,142-150,1575-1586
+  s_ca0e5e787aeed9::t_c8206668b07cb4 1587
+anode-core/tests/protocol.rs
+  s_ca0e5e787aeed9::t_e5ad87ad70aeff 527-548
+tests/desktop_hardware.rs
+  s_ca0e5e787aeed9::t_e0ad616bf73f72 1-136
+anode-core/tests/stubs/esptool
+  s_ca0e5e787aeed9::t_e5ad87ad70aeff 3,8-12
+anode-core/src/service/operations.rs
+  s_ca0e5e787aeed9::t_932819229fb18d 471-475,532-545,547,549-556
+docs/agent-interface-spec.md
+  s_ca0e5e787aeed9::t_ef9f951fac9f45 43-47
+docs/architecture.md
+  s_ca0e5e787aeed9::t_df36774e9fd6ef 164-167
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "badf0a36e8baee481e3939dd688eca8efe2e57ef",
+  "prompts": {},
+  "sessions": {
+    "s_ca0e5e787aeed9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e899ea0f-02fc-440e-aeee-8c86915fbaad",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "ericwachira-nrny <eric.wachira@neurony.ro>"
+    }
+  }
+}
