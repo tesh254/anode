@@ -40,8 +40,11 @@ so.
   `not_text`.
 - **Fixtures (§10.2)** cover esptool's `flash-id` and mpremote's `fs ls` only. The other captures need
   real tool output and have not been recorded.
-- **Layer 3 (§10.2)** and the Windows named pipe have not been run: the first
-  needs a board, and the second has only been compiled.
+- **Layer 3 (§10.2)** is `tests/desktop_hardware.rs` and `tests/hardware.rs`,
+  which read `ANODE_TEST_PORT`. The first passed on an ESP32-S3 behind a CH343
+  bridge. A chip on its own USB, a bootloader volume and every other board
+  family are untested.
+- **The Windows named pipe** has only been compiled.
 
 Everything Anode can do to a microcontroller today is reachable only by a
 person clicking in a GPUI window. This document specifies how that capability

@@ -1,9 +1,15 @@
 #!/bin/sh
 echo "esptool $*" >>"$CALLS"
+for last; do :; done
 case "$*" in
 *flash-id*) cat "$FIXTURE" ;;
 *write-flash*)
   echo 'Writing at 0x0 (50 %)'
+  # What a real board behind a CH343 said at this speed.
+  case "$*" in *'--baud 460800'*) if grep -q noisy "$last"; then
+    echo 'A fatal error occurred: Serial data stream stopped: Possible serial noise or corruption.'
+    exit 2
+  fi ;; esac
   sleep 0.4
   echo 'Hash of data verified'
   ;;

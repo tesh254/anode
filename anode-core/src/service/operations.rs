@@ -468,6 +468,11 @@ impl HardwareService {
                     })?;
                     let deliberate = p["deliberate"] == true;
                     let res = esp::probe(port, if deliberate { 7 } else { 2 }, &mut emit);
+                    if res.is_ok() {
+                        // Asking reset the board. Keep it until it has started,
+                        // or a Run that follows at once finds nobody there.
+                        std::thread::sleep(device::BOOT_TIME);
+                    }
                     self.device(p, true)?;
                     self.update(d, |d| {
                         d.probe_time = Some(now());
@@ -524,23 +529,31 @@ impl HardwareService {
                     cmd.args(["connect", port, "run"]).arg(tmp.path());
                     let limit =
                         p["output_limit"].as_u64().unwrap_or(32768).min(256 * 1024) as usize;
-                    let outcome = crate::control::as_program(|| {
-                        device::run_streaming(&mut cmd, &mut |DeviceEvent::Progress(line)| {
-                            j.progress(&line);
-                            let (output, truncated) = &mut *captured.borrow_mut();
-                            output.push_str(&line);
-                            output.push('\n');
-                            if output.len() > limit {
-                                *truncated = true;
-                                let mut i = output.len() - limit;
-                                while !output.is_char_boundary(i) {
-                                    i += 1
+                    let mut run = || {
+                        crate::control::as_program(|| {
+                            device::run_streaming(&mut cmd, &mut |DeviceEvent::Progress(line)| {
+                                j.progress(&line);
+                                let (output, truncated) = &mut *captured.borrow_mut();
+                                output.push_str(&line);
+                                output.push('\n');
+                                if output.len() > limit {
+                                    *truncated = true;
+                                    let mut i = output.len() - limit;
+                                    while !output.is_char_boundary(i) {
+                                        i += 1
+                                    }
+                                    output.drain(..i);
                                 }
-                                output.drain(..i);
-                            }
+                            })
                         })
-                    })
-                    .map_err(fail)?;
+                    };
+                    let mut outcome = run().map_err(fail)?;
+                    if !outcome.status.success() && device::board_was_not_ready(&outcome.tail) {
+                        j.progress("The board was still starting. Trying once more…");
+                        *captured.borrow_mut() = Default::default();
+                        std::thread::sleep(device::BOOT_TIME);
+                        outcome = run().map_err(fail)?;
+                    }
                     if !outcome.status.success() {
                         Err(fail(outcome.tail))
                     } else {

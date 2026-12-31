@@ -519,6 +519,9 @@ pub fn diagnose(tail: &str, expected: Option<Chip>) -> Diagnosis {
     if text.contains("timed out waiting for packet header")
         || text.contains("invalid head of packet")
         || text.contains("corrupt data")
+        || text.contains("serial data stream stopped")
+        || text.contains("possible serial noise or corruption")
+        || text.contains("md5 of file does not match")
     {
         return Diagnosis {
             kind: FailureKind::LinkUnstable,
@@ -726,6 +729,21 @@ Hard resetting via RTS pin...
         assert_eq!(bridged.baud, BRIDGE_BAUD);
         assert_eq!(bridged.slowed().baud, SLOW_BAUD);
         assert_eq!(bridged.slowed().offset, "0x1000");
+    }
+
+    /// Both lines are from esptool 5.2.0 against an ESP32-S3 behind a CH343
+    /// that could not hold 460800 baud. Only this kind earns the slower retry.
+    #[test]
+    fn a_link_that_drops_data_is_told_from_a_silent_board() {
+        for line in [
+            "A fatal error occurred: Serial data stream stopped: Possible serial noise or corruption.",
+            "A fatal error occurred: Invalid head of packet (0xFF): Possible serial noise or corruption.",
+        ] {
+            assert_eq!(diagnose(line, None).kind, FailureKind::LinkUnstable, "{line}");
+        }
+        let silent =
+            "A fatal error occurred: Failed to connect to ESP32-S3: No serial data received.";
+        assert_eq!(diagnose(silent, None).kind, FailureKind::NoAnswer);
     }
 
     #[test]

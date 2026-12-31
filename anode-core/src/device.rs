@@ -121,7 +121,33 @@ fn missing_tool(tool: Tool) -> String {
     format!("{} is not installed. {}", tool.name(), tool.install_hint())
 }
 
+/// How long a board takes from reset to a prompt that answers.
+pub const BOOT_TIME: Duration = Duration::from_millis(1500);
+
+/// Whether mpremote gave up before it reached the board's interpreter, which
+/// is what a board that is still starting looks like. Nothing has been run or
+/// written at that point, so trying again repeats nothing.
+///
+/// Only mpremote's own last line counts: a program may print anything.
+pub fn board_was_not_ready(output: &str) -> bool {
+    output
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .is_some_and(|line| {
+            line.starts_with("mpremote") && line.trim_end().ends_with("could not enter raw repl")
+        })
+}
+
 fn run_mpremote(port_path: &str, sub_args: &[&str]) -> MpremoteResult {
+    let first = run_mpremote_once(port_path, sub_args);
+    if first.success || !board_was_not_ready(&first.stderr) {
+        return first;
+    }
+    std::thread::sleep(BOOT_TIME);
+    run_mpremote_once(port_path, sub_args)
+}
+
+fn run_mpremote_once(port_path: &str, sub_args: &[&str]) -> MpremoteResult {
     let Some(mut command) = toolchain::command_for(Tool::Mpremote) else {
         return MpremoteResult {
             success: false,
@@ -1545,6 +1571,19 @@ pub fn probe_runtime(port_path: &str) -> Option<Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mpremote_itself_can_say_the_board_was_not_ready() {
+        assert!(board_was_not_ready(
+            "Traceback (most recent call last):\nmpremote.transport.TransportError: could not enter raw repl\n"
+        ));
+        assert!(board_was_not_ready("mpremote: could not enter raw repl"));
+        // Printed by a program that did run, so running it again would repeat it.
+        assert!(!board_was_not_ready("could not enter raw repl"));
+        assert!(!board_was_not_ready(
+            "mpremote.transport.TransportError: could not enter raw repl\nValueError: boom"
+        ));
+    }
 
     #[test]
     fn a_listing_separates_sizes_from_names() {

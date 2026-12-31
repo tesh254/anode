@@ -524,3 +524,25 @@ fn reading_a_board_file_is_exact_and_a_missing_one_is_not_a_lost_board() {
         assert_eq!(v["error"]["details"]["reason"], reason);
     }
 }
+
+#[test]
+fn a_flash_over_a_noisy_link_is_retried_once_at_a_slower_speed() {
+    let h = Host::new();
+    h.cli(&["policy", "supervised"]);
+    h.cli(&["pin", "esp32-s3-generic"]);
+    let image = h.root.join("image.bin");
+    fs::write(&image, b"noisy").unwrap();
+    let (status, _, stderr) = h.cli(&["flash", "--image", image.to_str().unwrap(), "--yes"]);
+    assert_eq!(status, 0, "{stderr}");
+    let calls = h.calls();
+    let writes: Vec<_> = calls
+        .lines()
+        .filter(|l| l.contains("write-flash"))
+        .collect();
+    assert_eq!(writes.len(), 2, "{calls}");
+    assert!(writes[0].contains("--baud 460800") && writes[1].contains("--baud 115200"));
+    let jobs = h.call("jobs.list", &json!({}));
+    let id = jobs["data"]["jobs"][0]["job_id"].clone();
+    let output = h.call("jobs.output", &json!({"job_id":id})).to_string();
+    assert!(output.contains(r#""reason":"link_unstable""#), "{output}");
+}

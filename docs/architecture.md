@@ -161,10 +161,10 @@ history.
 - Bootloader-volume firmware requires the board to be in its bootloader. Start
   from the connected board and enter it when prompted. Only the intended board
   should be in that mode; multiple mounted volumes are rejected.
-- Physical USB attach/reconnect and firmware writes still need hardware
-  validation. `tests/ui.rs` drives the main window headlessly, and
-  `anode-core/tests/protocol.rs` drives the host, CLI and MCP server against
-  stand-in tools; neither proves anything about a physical board.
+- One board has been checked end to end: an ESP32-S3 running MicroPython behind
+  a CH343 bridge. `tests/desktop_hardware.rs` clicks identify, Run, Stop,
+  Upload, REPL and flash on it. Other chips, other runtimes, native-USB
+  re-enumeration and unplugging mid-operation still need hardware validation.
 - macOS is the validated development platform; other platforms need build and
   packaging validation.
 
