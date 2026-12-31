@@ -1,0 +1,24 @@
+anode-core/src/service/operations.rs
+  s_32a0b8d4da6749::t_9d0870117b1e83 129-144,801-808,810-812,925-930,1114-1130
+docs/architecture.md
+  s_32a0b8d4da6749::t_9d0870117b1e83 170
+  s_32a0b8d4da6749::t_226691f1c298c7 171
+anode-core/tests/protocol.rs
+  s_32a0b8d4da6749::t_9d0870117b1e83 571
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e502a966f266baafa6f0feae378185cbd297fa65",
+  "prompts": {},
+  "sessions": {
+    "s_32a0b8d4da6749": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d406692e-a648-4005-af77-d0b6c9747ff6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "ericwachira-nrny <eric.wachira@neurony.ro>"
+    }
+  }
+}
