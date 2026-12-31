@@ -167,6 +167,7 @@ impl Job {
     fn expected_ms(&self) -> u64 {
         match self.kind.as_str() {
             "identify" | "device_fs" => 5_000,
+            "pull" => 10_000,
             "upload" | "exec" => 15_000,
             "flash" => 45_000,
             _ => 60_000,

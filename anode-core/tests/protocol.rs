@@ -683,3 +683,15 @@ fn a_sketch_is_rebuilt_before_upload_and_retried_on_a_noisy_link() {
     assert_eq!(noisy.len(), 3, "{noisy:?}");
     assert!(!noisy[1].contains("UploadSpeed") && noisy[2].contains("UploadSpeed=115200"));
 }
+
+#[test]
+fn an_agent_cannot_save_a_boards_code() {
+    let h = Host::new();
+    h.cli(&["policy", "supervised"]);
+    let device = h.call("devices.list", &json!({}))["data"]["devices"][0].clone();
+    let p =
+        json!({"device_key":device["device_key"],"generation":device["generation"],"into":h.root});
+    let v = h.call("project.pull", &p);
+    assert_eq!(v["error"]["code"], "permission_denied");
+    assert!(!h.calls().contains("connect"));
+}

@@ -159,6 +159,11 @@ pub struct Workspace {
     pub ports: Vec<PortIdentity>,
     pub(crate) hardware_generations: std::collections::HashMap<String, u64>,
     pub(crate) hardware_host: String,
+    /// What each board was last known to run.
+    pub(crate) device_runtimes: std::collections::HashMap<String, Runtime>,
+    pub(crate) board_code: Option<crate::views::board_code::BoardCode>,
+    /// The connection of each board whose code was already dealt with.
+    pub(crate) board_code_seen: std::collections::HashMap<String, u64>,
     pending_firmware: Option<FirmwareSource>,
     pub selected_port: String,
     pub available_profiles: Vec<ExecutionProfile>,
@@ -320,6 +325,9 @@ impl Workspace {
             ports: Vec::new(),
             hardware_generations: Default::default(),
             hardware_host: String::new(),
+            device_runtimes: Default::default(),
+            board_code: None,
+            board_code_seen: Default::default(),
             pending_firmware: None,
             selected_port: String::new(),
             available_profiles: Vec::new(),

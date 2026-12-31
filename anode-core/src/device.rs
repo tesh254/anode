@@ -372,9 +372,12 @@ pub fn drive_fs_ls(drive: &CircuitPythonDrive, path: &str) -> Result<Vec<DeviceF
     Ok(entries)
 }
 
+pub fn drive_fs_read(drive: &CircuitPythonDrive, path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(drive_path(drive, path)?).map_err(|e| e.to_string())
+}
+
 pub fn drive_fs_cat(drive: &CircuitPythonDrive, path: &str) -> Result<String, String> {
-    let bytes = std::fs::read(drive_path(drive, path)?).map_err(|e| e.to_string())?;
-    String::from_utf8(bytes).map_err(|_| NOT_TEXT.to_string())
+    String::from_utf8(drive_fs_read(drive, path)?).map_err(|_| NOT_TEXT.to_string())
 }
 
 pub fn drive_fs_rm(drive: &CircuitPythonDrive, path: &str) -> Result<(), String> {
@@ -1746,6 +1749,10 @@ pub fn parse_fs_ls(text: &str, remote_path: &str) -> Vec<DeviceFileEntry> {
 /// Copied rather than printed: `fs cat` goes through a console that turns every
 /// line ending into CRLF, so what was read could not be written back unchanged.
 pub fn device_fs_cat(port_path: &str, remote_path: &str) -> Result<String, String> {
+    String::from_utf8(device_fs_read(port_path, remote_path)?).map_err(|_| NOT_TEXT.to_string())
+}
+
+pub fn device_fs_read(port_path: &str, remote_path: &str) -> Result<Vec<u8>, String> {
     let copy = temporary_transfer_file(".txt")?;
     let result = run_mpremote(
         port_path,
@@ -1754,8 +1761,36 @@ pub fn device_fs_cat(port_path: &str, remote_path: &str) -> Result<String, Strin
     if !result.success {
         return Err(result.error());
     }
-    let bytes = std::fs::read(&copy).map_err(|error| error.to_string())?;
-    String::from_utf8(bytes).map_err(|_| NOT_TEXT.to_string())
+    std::fs::read(&copy).map_err(|error| error.to_string())
+}
+
+/// Run a script and return what it printed.
+pub fn run_script(port_path: &str, script: &str) -> Result<String, String> {
+    let file = temporary_transfer_file(".py")?;
+    std::fs::write(&file, script).map_err(|error| error.to_string())?;
+    let result = run_mpremote(port_path, &["run", file.to_string_lossy().as_ref()]);
+    if result.success {
+        Ok(result.stdout)
+    } else {
+        Err(result.error())
+    }
+}
+
+/// Start the board's own program again after mpremote stopped it.
+///
+/// Leaves mpremote's raw mode first, because a restart from there skips
+/// `main.py`. Not a hard reset: that would drop a native USB board off the bus,
+/// and its return would look like a new connection.
+pub fn resume_program(port_path: &str) -> Result<(), String> {
+    let mut port = serialport::new(port_path, crate::repl::REPL_BAUD)
+        .timeout(Duration::from_millis(200))
+        .open()
+        .map_err(|error| error.to_string())?;
+    for key in [b"\x02", b"\x04"] {
+        std::io::Write::write_all(&mut port, key).map_err(|error| error.to_string())?;
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Ok(())
 }
 
 pub const NOT_TEXT: &str = "This file is not UTF-8 text";

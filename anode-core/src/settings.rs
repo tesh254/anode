@@ -12,6 +12,8 @@ pub struct DeviceSettings {
     /// the user can correct without waiting for an Anode update.
     pub fqbn_overrides: std::collections::HashMap<String, String>,
     pub recent_boards: Vec<crate::hardware::RecentBoard>,
+    /// Boards whose code is saved on every connection, by device key.
+    pub save_code: Vec<String>,
 }
 pub fn config_dir() -> Option<PathBuf> {
     std::env::var_os("ANODE_CONFIG_DIR")

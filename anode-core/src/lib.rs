@@ -14,5 +14,6 @@ mod render;
 pub mod repl;
 pub mod service;
 pub mod settings;
+pub mod sync;
 pub mod toolchain;
 pub mod transport;

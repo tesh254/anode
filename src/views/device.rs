@@ -20,6 +20,7 @@ use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::select::{SelectGroup, SelectItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, WindowExt as _};
@@ -226,6 +227,17 @@ impl Workspace {
 
     fn render_connection_section(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = self.is_connected();
+        let python = connected && self.active_runtime().is_interpreted();
+        let reading = matches!(
+            self.board_code,
+            Some(super::board_code::BoardCode::Reading { .. })
+        );
+        // MicroPython only. CircuitPython is read from its drive every time.
+        let remembers = self
+            .selected_port_identity()
+            .map(|port| crate::hardware::device_key(&port))
+            .filter(|key| super::board_code::can_remember(key))
+            .filter(|_| python && self.active_runtime() == Runtime::MicroPython);
         let port_picker = picker_or_placeholder(
             self.pickers.port.as_ref(),
             "Connect a board over USB",
@@ -294,6 +306,18 @@ impl Workspace {
                                     })),
                             )
                             .child(
+                                Button::new("device-save-code")
+                                    .label("Save code")
+                                    .icon(IconName::Download)
+                                    .ghost()
+                                    .small()
+                                    .disabled(!python || reading || self.device_busy)
+                                    .tooltip("Save the board's Python files to this computer")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.save_board_code(cx)),
+                                    ),
+                            )
+                            .child(
                                 Button::new("device-connection-help")
                                     .label("Connection help…")
                                     .ghost()
@@ -302,7 +326,36 @@ impl Workspace {
                                         this.show_connection_help(window, cx);
                                     })),
                             ),
-                    ),
+                    )
+                    .when_some(remembers, |this, key| {
+                        let on = self.settings.device.save_code.contains(&key);
+                        this.child(
+                            h_flex()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    v_flex()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(div().text_sm().child("Save code on connect"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(cx.theme().muted_foreground)
+                                                .child("Stops this board's program for a few seconds each time."),
+                                        ),
+                                )
+                                .child(
+                                    Switch::new("device-save-on-connect")
+                                        .checked(on)
+                                        .small()
+                                        .accessibility_label("Save code on connect")
+                                        .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                            this.set_save_code(&key, *on, cx)
+                                        })),
+                                ),
+                        )
+                    }),
             )
     }
 

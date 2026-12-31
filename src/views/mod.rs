@@ -7,6 +7,7 @@
 //! `SelectState` entities live in [`Pickers`] and are created once so their
 //! selection survives re-renders.
 
+pub(crate) mod board_code;
 mod console;
 mod device;
 mod recovery;
@@ -238,6 +239,7 @@ impl Render for Workspace {
             .text_sm()
             .child(self.render_header(cx))
             .child(self.render_recovery_notice("workspace-recovery", cx))
+            .child(self.render_board_code_notice(cx))
             .when(
                 self.connection_dropped && !self.selected_port.is_empty(),
                 |this| this.child(self.render_connection_banner(cx)),

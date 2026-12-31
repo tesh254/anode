@@ -117,6 +117,13 @@ enum Cmd {
         #[arg(long)]
         runtime: Option<String>,
     },
+    /// Save a Python board's code to a folder, or bring that folder up to date
+    Pull {
+        device: Option<String>,
+        /// Where a new folder goes. The default is Documents/Anode
+        #[arg(long)]
+        into: Option<PathBuf>,
+    },
     /// Run Python on the board: run [DEVICE] FILE, or -c CODE
     Run {
         #[arg(num_args=0..=2)]
@@ -454,6 +461,16 @@ fn execute(a: &Args) -> Reply {
             let mut p = select(&mut c, device.as_deref())?;
             p["runtime"] = json!(runtime);
             ("project.upload", p)
+        }
+        Pull { device, into } => {
+            default_wait = true;
+            let mut p = select(&mut c, device.as_deref())?;
+            p["into"] = json!(into
+                .as_ref()
+                .map(std::path::absolute)
+                .transpose()
+                .map_err(service::internal)?);
+            ("project.pull", p)
         }
         Stop { device } => ("device.stop", select(&mut c, device.as_deref())?),
         Run {

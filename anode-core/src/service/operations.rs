@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     boards::FlashMethod,
     device::{DeviceEvent, FirmwareSource, FlashRequest},
-    esp, project,
+    esp, project, sync,
     toolchain::{self, Tool},
 };
 use sha2::{Digest, Sha256};
@@ -372,6 +372,7 @@ impl HardwareService {
             "firmware.preview" | "firmware.flash" => "flash",
             "project.build" => "build",
             "project.upload" => "upload",
+            "project.pull" => "pull",
             "device.exec" => "exec",
             "device.stop" => "stop",
             "device.fs" => "device_fs",
@@ -383,11 +384,28 @@ impl HardwareService {
         } else {
             Some(self.device(
                 p,
-                matches!(op, "flash" | "exec" | "upload")
+                matches!(op, "flash" | "exec" | "upload" | "pull")
                     || op == "device_fs"
                         && matches!(p["action"].as_str(), Some("write" | "remove")),
             )?)
         };
+        if op == "pull" {
+            if c.surface != "cli" && c.surface != "gui" {
+                return Err(err(
+                    "permission_denied",
+                    "Only a person can save a board's code to this computer",
+                ));
+            }
+            if d.as_ref()
+                .and_then(|d| d.active)
+                .is_some_and(|r| !r.is_interpreted())
+            {
+                return Err(err(
+                    "unsupported_operation",
+                    "This board runs a compiled program, which no longer contains its source",
+                ));
+            }
+        }
         if let Some(d) = d.as_ref().filter(|_| !matches!(op, "flash" | "build")) {
             self.needs_running(d)?;
         }
@@ -734,6 +752,7 @@ impl HardwareService {
                         _ => Err(err("invalid_argument", "Unknown filesystem operation")),
                     }
                 }
+                "pull" => self.pull(j, c, p, d.as_ref().unwrap(), &fail),
                 "build" | "upload" => self.project(j, c, p, d.as_ref(), op == "upload", &mut emit),
                 _ => Err(internal("Unknown job")),
             },
@@ -949,6 +968,116 @@ impl HardwareService {
             d.checked = Some(now());
         });
         Ok(json!({"write":{"ok":true,"duration_ms":elapsed,"bytes":bytes},"settle":settle}))
+    }
+    /// Save the board's code to its folder, or bring that folder up to date.
+    fn pull(
+        &self,
+        j: &Job,
+        c: &Client,
+        p: &Value,
+        d: &Device,
+        fail: &dyn Fn(String) -> Value,
+    ) -> Reply {
+        let drive = self.drive(d);
+        let _volume = match &drive.mount_path {
+            Some(mount) => Some(self.lease(LeaseKey::Volume(mount.clone()), c, "pull", Some(j))?),
+            None => None,
+        };
+        /// The board's program was stopped to read it, so start it again
+        /// however this ends.
+        struct Resume<'a>(Option<&'a str>);
+        impl Drop for Resume<'_> {
+            fn drop(&mut self) {
+                if let Some(port) = self.0 {
+                    let _ = device::resume_program(port);
+                }
+            }
+        }
+        let port = d.port.path.as_str();
+        let _resume = Resume((!drive.present).then_some(port));
+        j.progress("Reading the board's file list…");
+        let listing = if drive.present {
+            sync::list_drive(&drive)
+        } else {
+            sync::list_serial(port)
+        }
+        .map_err(fail)?;
+        if !sync::has_code(&listing.files) {
+            return Ok(json!({"status":"empty","skipped":listing.skipped}));
+        }
+
+        // A board on a bridge without a serial number is still known by its
+        // chip's address, once it has been asked.
+        let mut identity: Vec<String> = vec![];
+        if d.key.starts_with("usb:") {
+            identity.push(d.key.clone());
+        }
+        if let Some(mac) = d.report.as_ref().and_then(|r| r.mac.as_deref()) {
+            identity.push(format!("mac:{mac}"));
+        }
+        let links = sync::links();
+        let link = sync::find(&links, &identity, &listing.files);
+        let own = link.filter(|link| link.board.iter().any(|id| identity.contains(id)));
+        // Another board's folder with the same code starts from that code.
+        let base = own
+            .map(|link| link.base.clone())
+            .unwrap_or_else(|| link.map(|_| listing.files.clone()).unwrap_or_default());
+        let known = link.is_some();
+        let folder = match link {
+            Some(link) => link.folder.clone(),
+            None => {
+                let parent = p["into"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(sync::default_parent);
+                let name = d.matched(&DeviceSettings::load()).board.map(|b| b.name);
+                sync::create_folder(&parent, name.unwrap_or("board"), &listing.files)
+                    .map_err(internal)?
+            }
+        };
+        if known {
+            // Unsaved edits count as edits.
+            desktop::flush(&folder)?;
+        }
+        let changes = sync::compare(&base, &listing.files, |path| {
+            sync::local_checksum(&folder, path)
+        });
+        let copied = changes.pull.iter().try_for_each(|path| {
+            j.check()?;
+            j.progress(&format!("Reading {path}"));
+            let bytes = if drive.present {
+                device::drive_fs_read(&drive, path)
+            } else {
+                device::device_fs_read(port, &format!(":/{path}"))
+            }
+            .map_err(fail)?;
+            if sync::checksum(&bytes) != listing.files[path] {
+                return Err(internal(format!("{path} changed while it was being read")));
+            }
+            sync::write(&folder, path, &bytes).map_err(internal)
+        });
+        if let Err(e) = copied {
+            if !known {
+                // Made a moment ago, and holding only part of the code.
+                let _ = std::fs::remove_dir_all(&folder);
+            }
+            return Err(e);
+        }
+        sync::remember(sync::Link {
+            board: identity,
+            folder: folder.clone(),
+            base: sync::next_base(&base, &listing.files, &changes),
+        })
+        .map_err(internal)?;
+        let status = match (known, &changes) {
+            (false, _) => "new",
+            (_, c) if !c.conflicts.is_empty() => "conflicts",
+            (_, c) if !c.pull.is_empty() => "updated",
+            _ => "same",
+        };
+        Ok(
+            json!({"status":status,"folder":folder,"files":listing.files.len(),"fingerprint":sync::fingerprint(&listing.files),"changes":changes,"skipped":listing.skipped}),
+        )
     }
     fn project(
         &self,

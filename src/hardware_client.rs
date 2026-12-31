@@ -123,11 +123,18 @@ impl Workspace {
         let mut drive = Default::default();
         let mut drives = std::collections::HashMap::new();
         let mut generations = std::collections::HashMap::new();
+        let mut runtimes = std::collections::HashMap::new();
         let mut probes = std::collections::HashMap::new();
         for d in v["devices"].as_array().into_iter().flatten() {
             let usb = &d["usb"];
             let field = |k: &str| usb[k].as_str().map(str::to_owned);
             let key = d["device_key"].as_str().unwrap_or_default().to_owned();
+            if let Some(runtime) = d["runtime"]["active"]
+                .as_str()
+                .and_then(crate::boards::Runtime::from_id)
+            {
+                runtimes.insert(key.clone(), runtime);
+            }
             generations.insert(key.clone(), d["generation"].as_u64().unwrap_or(0));
             ports.push(PortIdentity {
                 path: d["port_path"].as_str().unwrap_or_default().into(),
@@ -165,6 +172,7 @@ impl Workspace {
         self.chip_probes = probes;
         self.device_drives = drives;
         self.hardware_generations = generations;
+        self.device_runtimes = runtimes;
         self.settings.device = anode_core::settings::DeviceSettings::load();
         if self.apply_port_snapshot(ports, drive, cx) || changed {
             if changed {
@@ -174,6 +182,7 @@ impl Workspace {
             }
             cx.notify();
         }
+        self.check_board_code(cx);
     }
     pub(crate) fn host_requests(
         &mut self,

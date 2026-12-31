@@ -140,6 +140,34 @@ fn device(d: &Value) -> String {
     out
 }
 
+fn pulled(r: &Value) -> String {
+    let folder = text(&r["folder"]);
+    let c = &r["changes"];
+    let mut out = match text(&r["status"]) {
+        "empty" => "This board has no Python code to save.\n".into(),
+        "new" => format!("Saved {} files to {folder}\n", r["files"]),
+        "updated" => format!(
+            "Brought over from the board: {}\n{folder}\n",
+            list(&c["pull"])
+        ),
+        "conflicts" => format!(
+            "Changed on the board and here, so left alone: {}\n{folder}\n",
+            list(&c["conflicts"])
+        ),
+        _ => format!("Nothing changed on the board.\n{folder}\n"),
+    };
+    for (label, files) in [
+        ("Changed here only", &c["edited"]),
+        ("No longer on the board", &c["removed_on_board"]),
+        ("Too large to read", &r["skipped"]),
+    ] {
+        if rows(files).next().is_some() {
+            let _ = writeln!(out, "{label}: {}", list(files));
+        }
+    }
+    out
+}
+
 /// A finished job, or a result that never needed one.
 fn outcome(kind: &str, r: &Value) -> String {
     if r["device"].is_object() {
@@ -167,6 +195,9 @@ fn outcome(kind: &str, r: &Value) -> String {
     } else {
         format!("Unsaved in the editor, so not included: {unsaved}\n")
     };
+    if kind == "pull" {
+        return pulled(r);
+    }
     match kind {
         // `run` has already printed what the board said.
         "exec" => String::new(),
