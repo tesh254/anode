@@ -95,6 +95,9 @@ enum Cmd {
         circuitpython: bool,
         #[arg(long)]
         image: Option<PathBuf>,
+        /// The model, for a board that is waiting in its bootloader
+        #[arg(long)]
+        board: Option<String>,
     },
     /// Compile a project
     Build {
@@ -412,6 +415,7 @@ fn execute(a: &Args) -> Reply {
             micropython,
             circuitpython,
             image,
+            board,
         } => {
             if *micropython as u8 + *circuitpython as u8 + image.is_some() as u8 != 1 {
                 return Err(err(
@@ -425,6 +429,7 @@ fn execute(a: &Args) -> Reply {
             } else {
                 json!({"kind":if *micropython{"micropython"}else{"circuitpython"}})
             };
+            p["board_id"] = json!(board);
             let preview = c.call("firmware.preview", &p)?;
             if !a.yes {
                 let mut e = err(

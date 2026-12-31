@@ -138,7 +138,10 @@ pub fn board_was_not_ready(output: &str) -> bool {
         .lines()
         .rfind(|line| !line.trim().is_empty())
         .is_some_and(|line| {
-            line.starts_with("mpremote") && line.trim_end().ends_with("could not enter raw repl")
+            line.starts_with("mpremote")
+                && (line.trim_end().ends_with("could not enter raw repl")
+                    // A port refuses to open for a moment after it appears.
+                    || line.contains("failed to access"))
         })
 }
 
@@ -905,6 +908,66 @@ pub fn boot_volumes(volume: Option<&str>, marker: &str) -> Vec<PathBuf> {
     mounts.sort();
     mounts.dedup();
     mounts
+}
+
+/// Boards that are in a UF2 bootloader. They have no serial port, only a drive,
+/// which is also how a board that was never programmed shows itself. The drive
+/// takes the place of the port path.
+pub fn bootloader_boards() -> Vec<crate::boards::PortIdentity> {
+    boot_volumes(None, "INFO_UF2.TXT")
+        .into_iter()
+        .map(|mount| {
+            let info = std::fs::read_to_string(mount.join("INFO_UF2.TXT")).unwrap_or_default();
+            bootloader_board(&mount.to_string_lossy(), &info)
+        })
+        .collect()
+}
+
+fn bootloader_board(mount: &str, info: &str) -> crate::boards::PortIdentity {
+    let field = |name: &str| {
+        info.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .map(|value| value.trim().to_string())
+    };
+    // The two chips' own bootloaders say nothing about the board they are on.
+    let product = match field("Board-ID:").as_deref() {
+        Some("RPI-RP2") => Some("0003"),
+        Some(id) if id.starts_with("RP2350") => Some("000f"),
+        _ => None,
+    };
+    crate::boards::PortIdentity {
+        path: mount.to_string(),
+        vendor_id: product.map(|_| "2e8a".to_string()),
+        product_id: product.map(str::to_string),
+        manufacturer: field("Model:"),
+        serial_number: None,
+    }
+}
+
+/// Restart a board running Python into its bootloader, which saves the user
+/// holding a button. Best effort: anything else on the board does not answer,
+/// and one that does goes away before it can reply.
+pub fn enter_bootloader(port_path: &str) {
+    const SCRIPT: &str = "try:\n import microcontroller as m\n \
+                          m.on_next_reset(m.RunMode.BOOTLOADER)\n m.reset()\n\
+                          except ImportError:\n import machine\n machine.bootloader()";
+    let _ = run_mpremote_once(port_path, &["exec", "--no-follow", SCRIPT]);
+}
+
+/// The first serial port that was not in `before`.
+pub fn wait_for_new_port(before: &[String]) -> Option<String> {
+    let deadline = std::time::Instant::now() + REAPPEAR_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        let ports = crate::hardware::enumerate_ports().unwrap_or_default();
+        if let Some(port) = crate::hardware::canonical_ports(ports)
+            .into_iter()
+            .find(|port| port.vendor_id.is_some() && !before.contains(&port.path))
+        {
+            return Some(port.path);
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    None
 }
 
 fn write_with_dfu_util(firmware: &Path, emit: &mut dyn FnMut(DeviceEvent)) -> FlashOutcome {
@@ -1757,6 +1820,9 @@ mod tests {
             "Traceback (most recent call last):\nmpremote.transport.TransportError: could not enter raw repl\n"
         ));
         assert!(board_was_not_ready("mpremote: could not enter raw repl"));
+        assert!(board_was_not_ready(
+            "mpremote: failed to access /dev/cu.usbmodem21101 (it may be in use by another program)"
+        ));
         // Printed by a program that did run, so running it again would repeat it.
         assert!(!board_was_not_ready("could not enter raw repl"));
         assert!(!board_was_not_ready(
@@ -1812,6 +1878,56 @@ mod tests {
         );
         assert_eq!(slower_fqbn("esp32:esp32:esp32:UploadSpeed=460800"), None);
         assert_eq!(slower_fqbn("arduino:avr:uno"), None);
+    }
+
+    #[test]
+    fn a_board_in_its_bootloader_is_known_by_its_chip_only() {
+        let find = |info: &str| {
+            let port = bootloader_board("/Volumes/X", info);
+            crate::boards::identify_board(Some(&port), &Default::default())
+        };
+        // As a Raspberry Pi Pico printed it.
+        let pico = find("UF2 Bootloader v3.0\r\nModel: Raspberry Pi RP2\r\nBoard-ID: RPI-RP2\r\n");
+        assert_eq!(pico.board.unwrap().id, "rp2040-generic");
+        assert!(!pico.exact, "a Pico W says the same");
+        let pico2 = find("UF2 Bootloader v1.0\nModel: Raspberry Pi RP2350\nBoard-ID: RP2350\n");
+        assert_eq!(pico2.board.unwrap().id, "rp2350-generic");
+        assert!(find("Model: Feather M4\nBoard-ID: SAMD51J19A-Feather-v0")
+            .board
+            .is_none());
+    }
+
+    #[test]
+    fn a_circuitpython_drive_names_its_board() {
+        // A Pico running CircuitPython presents Adafruit's vendor id.
+        let port = crate::boards::PortIdentity {
+            path: "/dev/cu.usbmodem1".into(),
+            vendor_id: Some("239a".into()),
+            product_id: Some("80f4".into()),
+            ..Default::default()
+        };
+        let find = |overrides: &[(&str, &str)]| {
+            let overrides = overrides
+                .iter()
+                .map(|(port, board)| (port.to_string(), board.to_string()))
+                .collect();
+            crate::boards::identify_board(Some(&port), &overrides)
+        };
+        let named = find(&[]).refined_by_circuitpython("raspberry_pi_pico");
+        assert_eq!(named.board.unwrap().id, "rpi-pico");
+        assert!(named.exact);
+        let s3 = find(&[]).refined_by_circuitpython("espressif_esp32s3_devkitc_1_n8r8");
+        assert_eq!(s3.board.unwrap().id, "esp32-s3-devkitc-1");
+        let pinned = find(&[("/dev/cu.usbmodem1", "xiao-rp2040")]);
+        let id = pinned.board.unwrap().id;
+        assert_eq!(
+            pinned
+                .refined_by_circuitpython("raspberry_pi_pico")
+                .board
+                .unwrap()
+                .id,
+            id
+        );
     }
 
     #[test]

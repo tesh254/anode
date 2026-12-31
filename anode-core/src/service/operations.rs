@@ -157,9 +157,36 @@ fn source(p: &Value) -> Result<FirmwareSource, Value> {
 }
 fn plan(d: &Device, p: &Value) -> Result<(FlashRequest, Value), Value> {
     let m = d.matched(&DeviceSettings::load());
-    let b = m
-        .board
-        .ok_or_else(|| err("board_unknown", "Identify or pin the board first"))?;
+    let waiting = crate::hardware::is_bootloader(&d.port);
+    // A drive cannot be pinned, so its model is named for this write alone.
+    let named = match p["board_id"].as_str().filter(|_| waiting) {
+        Some(id) => Some(
+            boards::board_by_id(id).ok_or_else(|| err("invalid_argument", "Unknown board id"))?,
+        ),
+        None => None,
+    };
+    let b = named.or(m.board).ok_or_else(|| {
+        if waiting {
+            let mut e = err(
+                "board_unknown",
+                "This bootloader does not say which board it is",
+            );
+            e["next"] = json!("Name the model: --board <id>");
+            e
+        } else {
+            err("board_unknown", "Identify or pin the board first")
+        }
+    })?;
+    if waiting {
+        let fits = matches!(b.flash, FlashMethod::MassStorage { volume, marker }
+            if device::boot_volumes(volume, marker).iter().any(|v| v.to_str() == Some(&d.port.path)));
+        if !fits {
+            return Err(err(
+                "invalid_argument",
+                format!("{} does not use this bootloader", b.name),
+            ));
+        }
+    }
     let req = FlashRequest {
         board: b,
         report: d.report.clone(),
@@ -231,9 +258,13 @@ fn plan(d: &Device, p: &Value) -> Result<(FlashRequest, Value), Value> {
             });
             v
         })
-        .unwrap_or_else(
-            || json!({"kind":discovery::method(b.flash),"detail":[b.flash.preparation()]}),
-        );
+        .unwrap_or_else(|| {
+            json!({"kind":discovery::method(b.flash),"detail":[if waiting {
+                Some("The board is in its bootloader and ready to be written.")
+            } else {
+                b.flash.preparation()
+            }]})
+        });
     let mut effects = vec![match b.flash {
         FlashMethod::Esptool => {
             "Erases the entire flash, including any files saved on the board.".to_owned()
@@ -244,6 +275,9 @@ fn plan(d: &Device, p: &Value) -> Result<(FlashRequest, Value), Value> {
         effects.push(format!("Replaces the currently running {running}."));
     }
     let mut warnings = vec![];
+    if waiting && named.is_none() && b.generic {
+        warnings.push("The bootloader names the chip and not the board. If this is a Pico W or another model with its own build, name it.");
+    }
     if b.flash == FlashMethod::Esptool && !silicon_known(&m, d) {
         warnings.push("Nothing has confirmed which chip this is. The write will be refused until the board is identified or pinned.");
     } else if m.from_override && d.report.is_none() {
@@ -338,6 +372,9 @@ impl HardwareService {
                         && matches!(p["action"].as_str(), Some("write" | "remove")),
             )?)
         };
+        if let Some(d) = d.as_ref().filter(|_| !matches!(op, "flash" | "build")) {
+            self.needs_running(d)?;
+        }
         let key = d.as_ref().map(|d| d.key.as_str()).unwrap_or("");
         let mut preview = Value::Null;
         if op == "flash" {
@@ -770,15 +807,31 @@ impl HardwareService {
             FirmwareSource::MicroPython => Runtime::MicroPython,
             _ => req.board.default_runtime(),
         };
+        // The board may already be waiting in its bootloader.
+        let waiting = crate::hardware::is_bootloader(&d.port).then(|| PathBuf::from(&d.port.path));
+        let ports_before: Vec<String> = crate::hardware::enumerate_ports()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|port| port.path)
+            .collect();
+        let mut asked = false;
         let mut volume_lease = None;
         let vol = if let FlashMethod::MassStorage { volume, marker } = req.board.flash {
             let end = Instant::now() + Duration::from_secs(60);
             loop {
                 j.check()?;
-                let v = device::boot_volumes(volume, marker);
+                let v = match &waiting {
+                    Some(mount) => vec![mount.clone()],
+                    None => device::boot_volumes(volume, marker),
+                };
                 match v.as_slice() {
                     [] if Instant::now() < end => {
                         j.set("waiting_for_user",json!({"kind":"enter_bootloader","instruction":req.board.flash.preparation(),"expires_unix_ms":now()+end.saturating_duration_since(Instant::now()).as_millis() as u64,"waiting_for":marker}));
+                        if !std::mem::replace(&mut asked, true)
+                            && d.active.is_none_or(|r| r.is_interpreted())
+                        {
+                            device::enter_bootloader(&d.port.path);
+                        }
                         std::thread::sleep(Duration::from_millis(250))
                     }
                     [] => return Err(err("timeout", "Bootloader volume did not appear")),
@@ -823,7 +876,12 @@ impl HardwareService {
                                 "Device changed while awaiting its bootloader",
                             ));
                         }
-                        if device::boot_volumes(v, m) != [path.clone()] {
+                        let mounted = device::boot_volumes(v, m);
+                        let same = match &waiting {
+                            Some(_) => mounted.contains(path),
+                            None => mounted == [path.clone()],
+                        };
+                        if !same {
                             return Err(err("ambiguous_volume", "Bootloader selection changed"));
                         }
                     } else {
@@ -855,7 +913,15 @@ impl HardwareService {
             return Err(failure(out.message(), Some(d), runtime));
         }
         let elapsed = start.elapsed().as_millis() as u64;
-        let settle = device::settle_report(&d.port.path, runtime, emit);
+        // A board flashed from its bootloader comes back as a port nobody has
+        // seen yet.
+        let port = match &waiting {
+            Some(_) => {
+                device::wait_for_new_port(&ports_before).unwrap_or_else(|| "its serial port".into())
+            }
+            None => d.port.path.clone(),
+        };
+        let settle = device::settle_report(&port, runtime, emit);
         // A board that re-enumerated is a new generation and starts unknown, so
         // this only updates one that kept its port throughout.
         let running = settle.running_firmware.clone();

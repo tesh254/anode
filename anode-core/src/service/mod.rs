@@ -155,7 +155,11 @@ impl HardwareService {
             Ok(s) if std::env::var("ANODE_ALLOW_FAKE_HARDWARE").as_deref() == Ok("1") => {
                 serde_json::from_str(&s).map_err(internal)?
             }
-            _ => hardware::enumerate_ports().map_err(internal)?,
+            _ => {
+                let mut ports = hardware::enumerate_ports().map_err(internal)?;
+                ports.extend(device::bootloader_boards());
+                ports
+            }
         };
         let ports = hardware::canonical_ports(raw.clone());
         let mut r = self.registry.lock().unwrap();
@@ -205,6 +209,7 @@ impl HardwareService {
                     active: None,
                     running: None,
                     checked: None,
+                    circuitpython: None,
                 }
             };
             d.last = now;
@@ -224,6 +229,14 @@ impl HardwareService {
         }
         r.devices = current;
         r.error = None;
+        let devices: Vec<_> = r.devices.values().cloned().collect();
+        drop(r);
+        for d in devices {
+            let build = self.drive(&d).board_name;
+            if build != d.circuitpython {
+                let _ = self.update(&d, |d| d.circuitpython = build);
+            }
+        }
         Ok(())
     }
     pub fn tick(&self) {
@@ -257,6 +270,18 @@ impl HardwareService {
         }
         Ok(d.clone())
     }
+    /// Refuse what only a running program can answer.
+    fn needs_running(&self, d: &Device) -> Result<(), Value> {
+        if !hardware::is_bootloader(&d.port) {
+            return Ok(());
+        }
+        let mut e = err(
+            "unsupported_operation",
+            "This board is in its bootloader and is not running a program",
+        );
+        e["next"] = json!("Flash firmware to it, or reconnect it without holding the button");
+        Err(e)
+    }
     fn update(&self, d: &Device, f: impl FnOnce(&mut Device)) -> Result<(), Value> {
         let mut r = self.registry.lock().unwrap();
         let target = r
@@ -287,6 +312,7 @@ impl HardwareService {
             .devices
             .values()
             .filter(|d| profiles::is_likely_hardware_port(&d.port))
+            .filter(|d| !hardware::is_bootloader(&d.port))
             .count();
         let identities: Vec<&str> = [
             d.port.serial_number.as_deref(),
@@ -384,6 +410,7 @@ impl HardwareService {
             "devices.get" => {
                 let mut d = self.device(p, false)?;
                 if p["check_runtime"] == true {
+                    self.needs_running(&d)?;
                     desktop::authorize(c, "check_runtime", &d.key, p, false, p)?;
                     let _l =
                         self.lease(LeaseKey::Device(d.key.clone()), c, "check runtime", None)?;
@@ -408,6 +435,14 @@ impl HardwareService {
                     return Err(err("permission_denied", "Only a person can pin a board"));
                 }
                 let d = self.device(p, true)?;
+                if hardware::is_bootloader(&d.port) {
+                    let mut e = err(
+                        "unsupported_operation",
+                        "A board in its bootloader has no lasting identity to pin",
+                    );
+                    e["next"] = json!("Name the model when flashing it instead: --board <id>");
+                    return Err(e);
+                }
                 let id = string(p, "board_id")?;
                 boards::board_by_id(id)
                     .ok_or_else(|| err("invalid_argument", "Unknown board id"))?;

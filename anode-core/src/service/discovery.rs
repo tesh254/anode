@@ -21,10 +21,15 @@ pub(super) struct Device {
     /// What the board said it is running, such as `MicroPython 1.24.1`.
     pub running: Option<String>,
     pub checked: Option<u64>,
+    /// The build its CIRCUITPY drive names, while one is mounted.
+    pub circuitpython: Option<String>,
 }
 impl Device {
     pub fn matched(&self, s: &DeviceSettings) -> BoardMatch {
-        let m = boards::identify_board(Some(&self.port), &s.board_overrides);
+        let mut m = boards::identify_board(Some(&self.port), &s.board_overrides);
+        if let Some(build) = &self.circuitpython {
+            m = m.refined_by_circuitpython(build);
+        }
         match self.report.as_ref().and_then(|r| r.chip) {
             Some(c) => m.refined_by_chip(c),
             None => m,
@@ -90,7 +95,7 @@ impl Device {
             );
         }
         if drive.present {
-            evidence.push(json!({"source":"circuitpy_volume","detail":format!("{} · CircuitPython {}",drive.board_name.as_deref().unwrap_or("Unnamed board"),drive.version.as_deref().unwrap_or("of unknown version")),"supports":"runtime"}));
+            evidence.push(json!({"source":"circuitpy_volume","detail":format!("{} · CircuitPython {}",drive.board_name.as_deref().unwrap_or("Unnamed board"),drive.version.as_deref().unwrap_or("of unknown version")),"supports":if m.exact{"board"}else{"runtime"}}));
         }
         if let Some(running) = &self.running {
             evidence.push(json!({"source":"repl_banner","detail":running,"supports":"runtime","at_unix_ms":self.checked}));

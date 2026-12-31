@@ -710,6 +710,24 @@ pub const BOARD_CATALOG: &[BoardDef] = &[
         note: None,
     },
 
+    BoardDef {
+        id: "rp2350-generic",
+        name: "Generic RP2350",
+        vendor: "Raspberry Pi",
+        chip: Chip::Rp2350,
+        runtimes: RP2_RUNTIMES,
+        flash: UF2_RP2350,
+        mpy_variant: Some("RPI_PICO2"),
+        cpy_board: None,
+        fqbn: Some("rp2040:rp2040:generic_rp2350"),
+        core: Some(CORE_RP2040),
+        pio_board: None,
+        generic: true,
+        // The id of the chip's own bootloader.
+        usb: &[usb_pid("2e8a", "000f")],
+        note: None,
+    },
+
     // -- Espressif development kits ---------------------------------------
     BoardDef {
         id: "esp32-devkitc",
@@ -904,7 +922,9 @@ pub const BOARD_CATALOG: &[BoardDef] = &[
         core: Some(CORE_RP2040),
         pio_board: Some("pico"),
         generic: false,
-        usb: &[usb_pid("2e8a", "0005"), usb_pid("2e8a", "000a"), usb("2e8a")],
+        // MicroPython and the Pico SDK use 0005 and 000a on every RP2040 and
+        // RP2350 board, a Pico W included, so neither names this one.
+        usb: &[usb("2e8a")],
         note: None,
     },
     BoardDef {
@@ -2130,6 +2150,29 @@ impl BoardMatch {
         } else {
             "Best guess"
         }
+    }
+
+    /// Take the board CircuitPython says it was built for. Its USB vendor id is
+    /// often Adafruit's whatever the board is, so the descriptor can name a
+    /// different product entirely. A pin still wins.
+    pub fn refined_by_circuitpython(mut self, build: &str) -> Self {
+        let id = if build.starts_with("espressif_esp32s3_devkitc_1") {
+            board_by_id("esp32-s3-devkitc-1")
+        } else {
+            BOARD_CATALOG
+                .iter()
+                .find(|board| board.cpy_board == Some(build))
+        };
+        let Some(board) = id.filter(|_| !self.from_override) else {
+            return self;
+        };
+        self.board = Some(board);
+        self.exact = true;
+        self.candidates = boards_for_chip(board.chip)
+            .into_iter()
+            .map(|board| board.id)
+            .collect();
+        self
     }
 
     /// Replace a descriptor-based guess with what the silicon itself

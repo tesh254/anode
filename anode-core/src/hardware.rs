@@ -20,6 +20,12 @@ pub fn device_key(port: &PortIdentity) -> String {
     }
 }
 
+/// Whether this is a bootloader drive standing in for a serial port. Only a
+/// firmware write means anything to such a board.
+pub fn is_bootloader(port: &PortIdentity) -> bool {
+    std::path::Path::new(&port.path).is_dir()
+}
+
 /// macOS enumerates both callout and dial-in aliases. Keep one entry per
 /// physical device and prefer the callout path for development tools.
 pub fn canonical_ports(ports: Vec<PortIdentity>) -> Vec<PortIdentity> {
@@ -88,6 +94,8 @@ pub fn remember_connections(
     let mut changed = false;
     for port in current
         .iter()
+        // A drive's name says nothing about which board it was.
+        .filter(|port| !is_bootloader(port))
         .filter(|port| port.vendor_id.is_some() || crate::profiles::is_likely_hardware_port(port))
     {
         let next = RecentBoard::from_port(port, overrides, now);

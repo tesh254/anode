@@ -766,7 +766,14 @@ impl Workspace {
     /// The board on a port: what the USB descriptor suggests, corrected by
     /// what the chip itself reported when it was asked.
     pub fn board_for_port(&self, port: &PortIdentity) -> BoardMatch {
-        let matched = boards::identify_board(Some(port), &self.settings.board_overrides);
+        let mut matched = boards::identify_board(Some(port), &self.settings.board_overrides);
+        if let Some(build) = self
+            .device_drives
+            .get(&crate::hardware::device_key(port))
+            .and_then(|drive| drive.board_name.as_deref())
+        {
+            matched = matched.refined_by_circuitpython(build);
+        }
         match self.chip_probes.get(&crate::hardware::device_key(port)) {
             Some(ChipProbe::Found(report)) => match report.chip {
                 Some(chip) => matched.refined_by_chip(chip),

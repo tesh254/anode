@@ -32,6 +32,13 @@ so.
   the closed set of §9.1.
 - **An agent's `identify` does not suspend a REPL** held by the window. It
   returns `port_busy` naming the REPL. The window's own identify still does.
+- **A board waiting in its bootloader is a device.** It has only a drive, so the
+  drive's path stands in for the port and the key. It can be flashed and nothing
+  else. `board_id` on a flash (`--board`) names the model for that write; it
+  cannot be pinned. This is how a new Pico shows itself.
+- **A board running Python is restarted into its bootloader** when a flash needs
+  the drive. The user is asked to hold the button at the same time, in case it
+  does not answer.
 - **CircuitPython files go through its drive.** The board cannot write while a
   computer has the drive mounted, so `device.fs` and uploads use the drive
   directly, and folders are kept. A drive is matched to its board by the `UID`
@@ -47,8 +54,8 @@ so.
   real tool output and have not been recorded.
 - **Layer 3 (§10.2)** is `tests/desktop_hardware.rs` and `tests/hardware.rs`,
   which read `ANODE_TEST_PORT`. The first passed on an ESP32-S3 behind a CH343
-  bridge. CircuitPython was checked by hand on an ESP32-S3 over its own USB. A
-  bootloader volume and every other board family are untested.
+  bridge. CircuitPython was checked by hand on an ESP32-S3 over its own USB, and a
+  Raspberry Pi Pico with both runtimes. Every other board family is untested.
 - **The Windows named pipe** has only been compiled.
 
 Everything Anode can do to a microcontroller today is reachable only by a

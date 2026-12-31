@@ -60,6 +60,7 @@ impl HardwareService {
     pub(super) fn repl(&self, c: &Client, m: &str, p: &Value) -> Reply {
         if m == "repl.open" {
             let d = self.device(p, true)?;
+            self.needs_running(&d)?;
             desktop::authorize(c, "repl", &d.key, p, false, p)?;
             let lease = self.lease(LeaseKey::Device(d.key.clone()), c, "REPL session", None)?;
             self.device(p, true)?;

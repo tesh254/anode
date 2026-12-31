@@ -158,14 +158,15 @@ history.
   build does not link. CircuitPython is still detected there by USB descriptor.
 - Boards without a serial number use the port path as identity and may create
   another history entry after renumbering.
-- Bootloader-volume firmware requires the board to be in its bootloader. Start
-  from the connected board and enter it when prompted. Only the intended board
+- Bootloader-volume firmware requires the board to be in its bootloader. A board
+  running Python is restarted into it; any other needs its button held. Only the intended board
   should be in that mode; multiple mounted volumes are rejected.
 - One board has been checked end to end: an ESP32-S3 running MicroPython behind
   a CH343 bridge. `tests/desktop_hardware.rs` clicks identify, Run, Stop,
   Upload, REPL and flash on it. CircuitPython was checked by hand on a second
   one, over its own USB port, and C and C++ projects through PlatformIO on a
-  third. `arduino-cli` sketches were checked on a fourth.
+  third. `arduino-cli` sketches were checked on a fourth,
+  and a Raspberry Pi Pico with MicroPython, CircuitPython and its UF2 drive.
   Other chips, `idf.py` and unplugging mid-operation still need hardware validation.
 - macOS is the validated development platform; other platforms need build and
   packaging validation.
