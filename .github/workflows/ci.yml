@@ -31,6 +31,13 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: cargo check --locked -p anode-core
 
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
+
   desktop:
     runs-on: macos-latest
     steps:

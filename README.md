@@ -28,9 +28,9 @@ cargo build --release --locked
 open target/release/Anode.app
 ```
 
-The script builds the native application, generates its standalone Anode icon,
-and creates a locally signed `.app` bundle. Distribution signing and notarization
-are separate release work.
+The script builds the application and a disk image, signed for this Mac only.
+Signing and notarizing for other people is described in
+[releasing](docs/release.md).
 
 ## Checks
 
@@ -52,6 +52,7 @@ anode identify
 anode flash --micropython --yes
 anode run main.py --yes
 anode doctor --board esp32-s3-generic
+anode pull            # save a Python board's code to a folder
 ```
 
 With one board attached the device can be left out. Add `--json` for a single
