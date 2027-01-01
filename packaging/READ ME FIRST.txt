@@ -1,0 +1,20 @@
+Anode 0.1.0-alpha.1
+
+Copyright (c) 2026 Kaleido Labs Limited.
+
+This is an alpha, for testing only. Please don't pass it on. It comes with no
+warranty, and it can erase a board: back up anything you want to keep.
+
+Needs a Mac with Apple silicon and macOS 12 or later. Drag Anode to Applications.
+
+Tried so far on ESP32-S3 boards and one Raspberry Pi Pico. Other boards are in
+the catalog and have not been tried.
+
+Flashing and running code use tools you install yourself:
+
+    python3 -m pip install --user mpremote esptool
+    brew install arduino-cli        (Arduino sketches)
+    python3 -m pip install --user platformio   (C and C++)
+
+Licences of the software inside: Anode.app > Show Package Contents >
+Contents > Resources > Third-Party-Notices.txt

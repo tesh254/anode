@@ -22,14 +22,24 @@ testers and the store to be refused. Internal testers need no review.
 1. Join the Apple Developer Program.
 2. Create a **Developer ID Application** certificate in Xcode, under
    Settings → Accounts → Manage Certificates.
-3. Store the notarization login: `xcrun notarytool store-credentials anode`.
+3. Export that certificate from Keychain Access and keep the file somewhere
+   safe. Apple cannot replace its private key.
+
+An Xcode signed in to the team is all that notarizing needs.
 
 ## Each release
 
 1. Set `version` in `Cargo.toml` and `anode-core/Cargo.toml`.
 2. Run the checks in the README, and `cargo audit`.
-3. Run `SIGN_IDENTITY="Developer ID Application: …" NOTARY_PROFILE=anode ./scripts/bundle-macos.sh`.
-4. Open the disk image on a Mac that has never built Anode.
+3. Update `packaging/READ ME FIRST.txt`, which goes in the disk image.
+4. With `SIGN_IDENTITY` set to the certificate's full name, run
+   `./scripts/bundle-macos.sh` and then `./scripts/notarize-with-xcode.sh`. The
+   disk image is ready when the second one prints its path.
+5. Open the disk image on a Mac that has never built Anode.
 
 The app is for Apple silicon only. Licences of the crates it contains are in
 `Contents/Resources/Third-Party-Notices.txt`.
+
+0.1.0-alpha.1 was approved on 2027-01-01, after just under two hours. The steps
+in `notarize-with-xcode.sh` were run by hand for it. The script itself has not
+been run from start to finish.
